@@ -1,0 +1,52 @@
+-- Canonical SmolVLM / Idefics3 Visual LLM (SigLIP Tanh-GELU Tower + Pixel-Shuffle Linear Connector + RoPE-GQA-SwiGLU Decoder)
+pos = linspace(0, L - 1, L)
+M[i, j] = 1e9 * ((pos[j] - pos[i]) > 0)
+
+rms(x, w, eps) = w * (x / sqrt(mean(x * x) + eps))
+ln(x, w, b, eps) = w * ((x - mu) / sqrt(mean((x - mu) * (x - mu)) + eps)) + b
+  where mu = mean(x)
+silu(u) = u * sigmoid(u)
+gelu_tanh(u) = 0.5 * u * (1.0 + tanh(sqrt(2.0 / pi) * (u + 0.044715 * u * u * u)))
+rope(v, c, s) = v * c + (Rot v) * s
+
+v_embed(ni, dv, pd) ? Wp[dv, pd], bp[dv], Pv[ni, dv] = \patches. y
+  where y[t: 0..ni-1] = Wp patches[t] + bp + Pv[t]
+
+v_attn(dv, dkv, nhv) ? LnW[dv], LnB[dv], Wq[nhv, dkv, dv], bq[nhv, dkv], Wk[nhv, dkv, dv], bk[nhv, dkv], Wv[nhv, dkv, dv], bv[nhv, dkv], Wo[nhv, dv, dkv], bo[dv] = \xs. y
+  where nx[i] = ln(xs[i], LnW, LnB, VEPS),
+        q[h, i] = Wq[h] nx[i] + bq[h],
+        k[h, j] = Wk[h] nx[j] + bk[h],
+        v[h, j] = Wv[h] nx[j] + bv[h],
+        y[i] = xs[i] + bo + +[h: 0..nhv-1] Wo[h] E[j ~ %[j; sqrt(dkv)] (0.0 - q[h, i] . k[h, j])] v[h, j]
+
+v_mlp(dv, dhv) ? LnW[dv], LnB[dv], W1[dhv, dv], b1[dhv], W2[dv, dhv], b2[dv] =
+  map(\x. x + W2 gelu_tanh(W1 ln(x, LnW, LnB, VEPS) + b1) + b2)
+
+-- Idefics3 / SmolVLM Pixel-Shuffle Connector: folds each (SF x SF) spatial patch block into 1 visual token of width DM
+v_conn(nv, sf2, dv, dm) ? LnW[dv], LnB[dv], Wc[sf2, dm, dv] = \xs. y
+  where nx[i] = ln(xs[i], LnW, LnB, VEPS),
+        y[t: 0..nv-1] = +[s: 0..sf2-1] Wc[s] (Ps[s, t] nx)
+
+vision(ni, nv, sf2, dv, pd, dkv, nhv, dhv, dm) =
+  v_embed(ni, dv, pd) >> ((v_attn(dv, dkv, nhv) >> v_mlp(dv, dhv)) ** NVL) >> v_conn(nv, sf2, dv, dm)
+
+mm_fuse(v, dm) ? Em[v, dm] = \vis toks. Iv vis + It Em[toks]
+
+l_attn(dm, dk, nkv, ng) ? RmsW[dm], Wq[nkv, ng, dk, dm], bq[nkv, ng, dk], Wk[nkv, dk, dm], bk[nkv, dk], Wv[nkv, dk, dm], bv[nkv, dk], Wo[nkv, ng, dm, dk] = \xs. y
+  where nx[i] = rms(xs[i], RmsW, LEPS),
+        q[kv, g, i] = rope(Wq[kv, g] nx[i] + bq[kv, g], Cos[i], Sin[i]),
+        k[kv, j]    = rope(Wk[kv] nx[j] + bk[kv], Cos[j], Sin[j]),
+        v[kv, j]    = Wv[kv] nx[j] + bv[kv],
+        y[i] = xs[i] + +[kv: 0..nkv-1] +[g: 0..ng-1] Wo[kv, g] E[j ~ %[j; sqrt(dk)] (M[i, j] - q[kv, g, i] . k[kv, j])] v[kv, j]
+
+l_ffn(dm, dh) ? RmsW[dm], Wg[dh, dm], Wu[dh, dm], Wd[dm, dh] =
+  map(\x. (\nx. x + Wd (silu(Wg nx) * (Wu nx))) (rms(x, RmsW, LEPS)))
+
+l_out(dm, v) ? RmsW[dm], Wo[v, dm] = map(\x. Wo rms(x, RmsW, LEPS))
+
+v_enc = vision(NI, NV, SF2, DV, PD, DKV, NHV, DHV, DM)
+mm_in = mm_fuse(V, DM)
+l_dec = ((l_attn(DM, DK, NKV, NG) >> l_ffn(DM, DH)) ** NL) >> l_out(DM, V)
+
+fit = @ +[i] xent((l_dec(mm_in(v_enc(Patches), Toks)))[i], Toks[i]) / L
+logits = l_dec(mm_in(v_enc(Patches), Toks))

@@ -17,7 +17,7 @@ def main() -> None:
     ap.add_argument("source", help="Local directory with config.json + *.safetensors, or HuggingFace repo ID (org/model)")
     ap.add_argument("-o", "--out", required=True, help="Output directory for model.sel and tensors.npz")
     ap.add_argument("--seq-len", type=int, default=64, help="Token sequence length L (or text token length NT for VLM)")
-    ap.add_argument("--family", choices=["gpt2", "llama", "gemma", "vlm"], default=None, help="Override detected family")
+    ap.add_argument("--family", choices=["gpt2", "llama", "gemma", "vlm", "smolvlm"], default=None, help="Override detected family")
     args = ap.parse_args()
 
     res = ingest_model(args.source, Path(args.out), seq_len=args.seq_len, family=args.family)

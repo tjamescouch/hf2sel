@@ -169,7 +169,9 @@ def _pick(weights: Mapping[str, np.ndarray], candidates: Iterable[str], *, requi
 def detect_family(cfg: Mapping[str, Any]) -> str:
     mt = str(cfg.get("model_type", "")).lower()
     archs = " ".join(str(a).lower() for a in cfg.get("architectures", []))
-    if "vision_config" in cfg or any(tag in mt or tag in archs for tag in ("llava", "paligemma", "idefics", "smolvlm", "qwen2_vl", "vlm")):
+    if any(tag in mt or tag in archs for tag in ("idefics3", "smolvlm")) or ("vision_config" in cfg and "scale_factor" in cfg):
+        return "smolvlm"
+    if "vision_config" in cfg or any(tag in mt or tag in archs for tag in ("llava", "paligemma", "idefics", "qwen2_vl", "vlm")):
         return "vlm"
     if "gpt2" in mt or "gpt2" in archs:
         return "gpt2"
@@ -293,7 +295,15 @@ def _map_llama_or_gemma(
     theta = float(cfg.get("rope_theta", 10000.0))
 
     cos, sin, rot = build_rope_tables(seq_len, dk, theta=theta, dtype=dtype)
-    em = _pick(w, (f"{prefix}embed_tokens.weight", "language_model.model.embed_tokens.weight", "embed_tokens.weight")).astype(dtype)
+    em = _pick(
+        w,
+        (
+            f"{prefix}embed_tokens.weight",
+            "model.text_model.embed_tokens.weight",
+            "language_model.model.embed_tokens.weight",
+            "embed_tokens.weight",
+        ),
+    ).astype(dtype)
 
     payload: Dict[str, np.ndarray] = {
         "L": np.asarray(float(seq_len), dtype=np.float64),
@@ -322,11 +332,12 @@ def _map_llama_or_gemma(
 
     for l in range(nl):
         idx = l
-        lp = (
-            f"{prefix}layers.{l}."
-            if f"{prefix}layers.{l}.self_attn.q_proj.weight" in w
-            else f"language_model.model.layers.{l}."
-        )
+        if f"{prefix}layers.{l}.self_attn.q_proj.weight" in w:
+            lp = f"{prefix}layers.{l}."
+        elif f"model.text_model.layers.{l}.self_attn.q_proj.weight" in w:
+            lp = f"model.text_model.layers.{l}."
+        else:
+            lp = f"language_model.model.layers.{l}."
         wq = w[f"{lp}self_attn.q_proj.weight"].astype(dtype).reshape(nkv, ng, dk, dm)
         wk = w[f"{lp}self_attn.k_proj.weight"].astype(dtype).reshape(nkv, dk, dm)
         wv = w[f"{lp}self_attn.v_proj.weight"].astype(dtype).reshape(nkv, dk, dm)
@@ -366,9 +377,17 @@ def _map_llama_or_gemma(
         payload[f"p::{ffn_mod}{idx}.Wu"] = np.ascontiguousarray(w[f"{lp}mlp.up_proj.weight"].astype(dtype))
         payload[f"p::{ffn_mod}{idx}.Wd"] = np.ascontiguousarray(w[f"{lp}mlp.down_proj.weight"].astype(dtype))
 
-    norm_w = _pick(w, (f"{prefix}norm.weight", "language_model.model.norm.weight", "norm.weight")).astype(dtype)
+    norm_w = _pick(
+        w,
+        (
+            f"{prefix}norm.weight",
+            "model.text_model.norm.weight",
+            "language_model.model.norm.weight",
+            "norm.weight",
+        ),
+    ).astype(dtype)
     tie = bool(cfg.get("tie_word_embeddings", False))
-    lm_head = None if tie else _pick(w, ("lm_head.weight", "language_model.lm_head.weight"), required=False)
+    lm_head = None if tie else _pick(w, ("lm_head.weight", "model.text_model.lm_head.weight", "language_model.lm_head.weight"), required=False)
     payload[f"p::{out_mod}0.RmsW"] = norm_w
     payload[f"p::{out_mod}0.Wo"] = lm_head.astype(dtype) if lm_head is not None else em
     return payload, {"L": seq_len, "DM": dm, "NH": nh, "NKV": nkv, "NG": ng, "DK": dk, "DH": dh, "NL": nl, "V": v}
@@ -493,6 +512,158 @@ def _map_vlm(
     return payload, dims
 
 
+def _map_smolvlm(
+    cfg: Mapping[str, Any],
+    w: Mapping[str, np.ndarray],
+    *,
+    text_seq_len: int,
+    dtype,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
+    """Map SmolVLM / Idefics3 (`SigLIP Tanh-GELU` + `pixel_shuffle(scale_factor)` + no-bias Linear connector + `RoPE-GQA-SwiGLU`)."""
+    vcfg = cfg["vision_config"]
+    tcfg = cfg.get("text_config", cfg)
+
+    dv = int(vcfg["hidden_size"])
+    nhv = int(vcfg["num_attention_heads"])
+    dkv = dv // nhv
+    dhv = int(vcfg["intermediate_size"])
+    nvl = int(vcfg["num_hidden_layers"])
+    img_size = int(vcfg.get("image_size", 512))
+    patch_size = int(vcfg.get("patch_size", 16))
+    channels = int(vcfg.get("num_channels", 3))
+    sf = int(cfg.get("scale_factor", tcfg.get("pixel_shuffle_factor", 4)))
+    gh = img_size // patch_size
+    gw = img_size // patch_size
+    if gh % sf != 0 or gw % sf != 0:
+        raise ValueError(f"Patch grid ({gh}x{gw}) must be divisible by scale_factor={sf}")
+    ni = gh * gw
+    sf2 = sf * sf
+    oh, ow = gh // sf, gw // sf
+    nv = oh * ow
+    pd = channels * patch_size * patch_size
+    veps = float(vcfg.get("layer_norm_eps", 1e-6))
+
+    dm = int(tcfg["hidden_size"])
+    total_l = nv + int(text_seq_len)
+
+    t_prefix = (
+        "model.text_model."
+        if "model.text_model.embed_tokens.weight" in w
+        else ("language_model.model." if "language_model.model.embed_tokens.weight" in w else "model.")
+    )
+    lang_payload, lang_dims = _map_llama_or_gemma(
+        "llama",
+        tcfg,
+        w,
+        seq_len=total_l,
+        dtype=dtype,
+        prefix=t_prefix,
+        mod_prefix="l_",
+    )
+
+    vp = (
+        "model.vision_model."
+        if "model.vision_model.embeddings.patch_embedding.weight" in w
+        else ("vision_tower.vision_model." if "vision_tower.vision_model.embeddings.patch_embedding.weight" in w else "vision_model.")
+    )
+    wp_conv = w[f"{vp}embeddings.patch_embedding.weight"].astype(dtype)
+    wp = np.ascontiguousarray(wp_conv.reshape(dv, pd))
+    bp_raw = w.get(f"{vp}embeddings.patch_embedding.bias")
+    bp = bp_raw.astype(dtype) if bp_raw is not None else np.zeros((dv,), dtype=dtype)
+    pv = np.ascontiguousarray(w[f"{vp}embeddings.position_embedding.weight"].astype(dtype)[:ni])
+
+    # Build exact Idefics3 pixel_shuffle gather matrix Ps[sf2, nv, ni]
+    ps = np.zeros((sf2, nv, ni), dtype=dtype)
+    for br in range(oh):
+        for bc in range(ow):
+            t = br * ow + bc
+            for sr in range(sf):
+                for sc in range(sf):
+                    s = sr * sf + sc
+                    ps[s, t, (br * sf + sr) * gw + (bc * sf + sc)] = 1.0
+
+    iv = np.zeros((total_l, nv), dtype=dtype)
+    for t in range(nv):
+        iv[t, t] = 1.0
+    it = np.zeros((total_l, total_l), dtype=dtype)
+    for t in range(nv, total_l):
+        it[t, t] = 1.0
+
+    payload = dict(lang_payload)
+    payload.update(
+        {
+            "NI": np.asarray(float(ni), dtype=np.float64),
+            "NV": np.asarray(float(nv), dtype=np.float64),
+            "SF2": np.asarray(float(sf2), dtype=np.float64),
+            "PD": np.asarray(float(pd), dtype=np.float64),
+            "DV": np.asarray(float(dv), dtype=np.float64),
+            "NHV": np.asarray(float(nhv), dtype=np.float64),
+            "DKV": np.asarray(float(dkv), dtype=np.float64),
+            "DHV": np.asarray(float(dhv), dtype=np.float64),
+            "NVL": np.asarray(float(nvl), dtype=np.float64),
+            "VEPS": np.asarray(veps, dtype=np.float64),
+            "Ps": ps,
+            "Iv": iv,
+            "It": it,
+            "Patches": np.zeros((ni, pd), dtype=dtype),
+            "Toks": np.zeros((total_l,), dtype=np.int32),
+            "p::v_embed0.Wp": wp,
+            "p::v_embed0.bp": bp,
+            "p::v_embed0.Pv": pv,
+        }
+    )
+
+    for l in range(nvl):
+        lp = f"{vp}encoder.layers.{l}."
+        wq = w[f"{lp}self_attn.q_proj.weight"].astype(dtype).reshape(nhv, dkv, dv)
+        bq = w[f"{lp}self_attn.q_proj.bias"].astype(dtype).reshape(nhv, dkv)
+        wk = w[f"{lp}self_attn.k_proj.weight"].astype(dtype).reshape(nhv, dkv, dv)
+        bk = w[f"{lp}self_attn.k_proj.bias"].astype(dtype).reshape(nhv, dkv)
+        wv = w[f"{lp}self_attn.v_proj.weight"].astype(dtype).reshape(nhv, dkv, dv)
+        bv = w[f"{lp}self_attn.v_proj.bias"].astype(dtype).reshape(nhv, dkv)
+        wo = np.ascontiguousarray(
+            w[f"{lp}self_attn.out_proj.weight"].astype(dtype).reshape(dv, nhv, dkv).transpose(1, 0, 2)
+        )
+        bo = w[f"{lp}self_attn.out_proj.bias"].astype(dtype)
+
+        payload[f"p::v_attn{l}.LnW"] = w[f"{lp}layer_norm1.weight"].astype(dtype)
+        payload[f"p::v_attn{l}.LnB"] = w[f"{lp}layer_norm1.bias"].astype(dtype)
+        payload[f"p::v_attn{l}.Wq"] = np.ascontiguousarray(wq)
+        payload[f"p::v_attn{l}.bq"] = np.ascontiguousarray(bq)
+        payload[f"p::v_attn{l}.Wk"] = np.ascontiguousarray(wk)
+        payload[f"p::v_attn{l}.bk"] = np.ascontiguousarray(bk)
+        payload[f"p::v_attn{l}.Wv"] = np.ascontiguousarray(wv)
+        payload[f"p::v_attn{l}.bv"] = np.ascontiguousarray(bv)
+        payload[f"p::v_attn{l}.Wo"] = wo
+        payload[f"p::v_attn{l}.bo"] = bo
+
+        payload[f"p::v_mlp{l}.LnW"] = w[f"{lp}layer_norm2.weight"].astype(dtype)
+        payload[f"p::v_mlp{l}.LnB"] = w[f"{lp}layer_norm2.bias"].astype(dtype)
+        payload[f"p::v_mlp{l}.W1"] = np.ascontiguousarray(w[f"{lp}mlp.fc1.weight"].astype(dtype))
+        payload[f"p::v_mlp{l}.b1"] = w[f"{lp}mlp.fc1.bias"].astype(dtype)
+        payload[f"p::v_mlp{l}.W2"] = np.ascontiguousarray(w[f"{lp}mlp.fc2.weight"].astype(dtype))
+        payload[f"p::v_mlp{l}.b2"] = w[f"{lp}mlp.fc2.bias"].astype(dtype)
+
+    post_ln_w = _pick(w, (f"{vp}post_layernorm.weight",), required=False)
+    post_ln_b = _pick(w, (f"{vp}post_layernorm.bias",), required=False)
+    w_proj = _pick(
+        w,
+        (
+            "model.connector.modality_projection.proj.weight",
+            "connector.modality_projection.proj.weight",
+        ),
+    ).astype(dtype)  # (dm, sf2 * dv)
+    wc = np.ascontiguousarray(w_proj.reshape(dm, sf2, dv).transpose(1, 0, 2))  # (sf2, dm, dv)
+
+    payload["p::v_conn0.LnW"] = post_ln_w.astype(dtype) if post_ln_w is not None else np.ones((dv,), dtype=dtype)
+    payload["p::v_conn0.LnB"] = post_ln_b.astype(dtype) if post_ln_b is not None else np.zeros((dv,), dtype=dtype)
+    payload["p::v_conn0.Wc"] = wc
+
+    dims = dict(lang_dims)
+    dims.update({"NI": ni, "NV": nv, "SF": sf, "NT": int(text_seq_len), "PD": pd, "DV": dv, "NHV": nhv, "NVL": nvl})
+    return payload, dims
+
+
 def ingest_model(
     source: Path | str,
     out_dir: Path | str,
@@ -527,6 +698,8 @@ def ingest_model(
         payload, dims = _map_llama_or_gemma(fam, cfg, weights, seq_len=seq_len, dtype=dtype)
     elif fam == "vlm":
         payload, dims = _map_vlm(cfg, weights, text_seq_len=seq_len, dtype=dtype)
+    elif fam == "smolvlm":
+        payload, dims = _map_smolvlm(cfg, weights, text_seq_len=seq_len, dtype=dtype)
     else:
         raise ValueError(f"Unknown model family '{fam}'")
 

@@ -15,6 +15,10 @@ def _gelu(x: np.ndarray) -> np.ndarray:
     return 0.5 * x * (1.0 + erf(x / math.sqrt(2.0)))
 
 
+def _gelu_tanh(x: np.ndarray) -> np.ndarray:
+    return 0.5 * x * (1.0 + np.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * (x ** 3))))
+
+
 def _silu(x: np.ndarray) -> np.ndarray:
     return x / (1.0 + np.exp(-x))
 
@@ -210,3 +214,66 @@ def ref_vlm_forward(
     txt_emb = em[text_toks]
     fused = np.concatenate([vis_emb, txt_emb], axis=0)
     return ref_llama_or_gemma_hidden(tcfg, w, fused, gemma=False, prefix="language_model.model.")
+
+
+def ref_smolvlm_forward(
+    cfg: Mapping[str, Any],
+    w: Mapping[str, np.ndarray],
+    image_hwc: np.ndarray,
+    text_toks: np.ndarray,
+) -> np.ndarray:
+    """Exact HuggingFace Idefics3 / SmolVLM forward pass (SigLIP Tanh-GELU + Idefics3Connector.pixel_shuffle + VLlama3 GQA)."""
+    vcfg = cfg["vision_config"]
+    tcfg = cfg["text_config"]
+    dv = int(vcfg["hidden_size"])
+    nhv = int(vcfg["num_attention_heads"])
+    dkv = dv // nhv
+    nvl = int(vcfg["num_hidden_layers"])
+    p = int(vcfg["patch_size"])
+    sf = int(cfg["scale_factor"])
+    veps = float(vcfg.get("layer_norm_eps", 1e-6))
+
+    img = image_hwc.astype(np.float64)
+    h, wid, _ = img.shape
+    wp_conv = w["model.vision_model.embeddings.patch_embedding.weight"].astype(np.float64)
+    bp_conv = w["model.vision_model.embeddings.patch_embedding.bias"].astype(np.float64)
+    vis_tokens = []
+    for r in range(0, h, p):
+        for col in range(0, wid, p):
+            patch_chw = np.transpose(img[r : r + p, col : col + p, :], (2, 0, 1))
+            vis_tokens.append(np.tensordot(wp_conv, patch_chw, axes=([1, 2, 3], [0, 1, 2])) + bp_conv)
+    vx = np.stack(vis_tokens, axis=0)
+    ni = vx.shape[0]
+    vx = vx + w["model.vision_model.embeddings.position_embedding.weight"].astype(np.float64)[:ni]
+
+    for l in range(nvl):
+        lp = f"model.vision_model.encoder.layers.{l}."
+        nx = _layernorm(vx, w[f"{lp}layer_norm1.weight"].astype(np.float64), w[f"{lp}layer_norm1.bias"].astype(np.float64), veps)
+        q = (nx @ w[f"{lp}self_attn.q_proj.weight"].astype(np.float64).T + w[f"{lp}self_attn.q_proj.bias"].astype(np.float64)).reshape(ni, nhv, dkv).transpose(1, 0, 2)
+        k = (nx @ w[f"{lp}self_attn.k_proj.weight"].astype(np.float64).T + w[f"{lp}self_attn.k_proj.bias"].astype(np.float64)).reshape(ni, nhv, dkv).transpose(1, 0, 2)
+        v = (nx @ w[f"{lp}self_attn.v_proj.weight"].astype(np.float64).T + w[f"{lp}self_attn.v_proj.bias"].astype(np.float64)).reshape(ni, nhv, dkv).transpose(1, 0, 2)
+        att = _softmax((q @ np.swapaxes(k, -1, -2)) / math.sqrt(dkv))
+        ctx = (att @ v).transpose(1, 0, 2).reshape(ni, dv)
+        vx = vx + (ctx @ w[f"{lp}self_attn.out_proj.weight"].astype(np.float64).T + w[f"{lp}self_attn.out_proj.bias"].astype(np.float64))
+
+        nx2 = _layernorm(vx, w[f"{lp}layer_norm2.weight"].astype(np.float64), w[f"{lp}layer_norm2.bias"].astype(np.float64), veps)
+        hm = _gelu_tanh(nx2 @ w[f"{lp}mlp.fc1.weight"].astype(np.float64).T + w[f"{lp}mlp.fc1.bias"].astype(np.float64))
+        vx = vx + (hm @ w[f"{lp}mlp.fc2.weight"].astype(np.float64).T + w[f"{lp}mlp.fc2.bias"].astype(np.float64))
+
+    vx = _layernorm(
+        vx,
+        w["model.vision_model.post_layernorm.weight"].astype(np.float64),
+        w["model.vision_model.post_layernorm.bias"].astype(np.float64),
+        veps,
+    )
+
+    # Exact HuggingFace Idefics3Connector.pixel_shuffle
+    gh = gw = int(round(ni ** 0.5))
+    shuf = vx.reshape(1, gh, gw, dv).reshape(1, gh, gw // sf, dv * sf).transpose(0, 2, 1, 3)
+    shuf = shuf.reshape(1, gw // sf, gh // sf, dv * (sf * sf)).transpose(0, 2, 1, 3).reshape(ni // (sf * sf), dv * (sf * sf))
+    vis_emb = shuf @ w["model.connector.modality_projection.proj.weight"].astype(np.float64).T
+
+    em = w["model.text_model.embed_tokens.weight"].astype(np.float64)
+    txt_emb = em[text_toks]
+    fused = np.concatenate([vis_emb, txt_emb], axis=0)
+    return ref_llama_or_gemma_hidden(tcfg, w, fused, gemma=False, prefix="model.text_model.")

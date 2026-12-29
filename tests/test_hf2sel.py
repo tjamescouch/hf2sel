@@ -15,6 +15,7 @@ from hf2sel.ingest import save_safetensors_file
 from tests.reference_hf import (
     ref_gpt2_forward,
     ref_llama_or_gemma_forward,
+    ref_smolvlm_forward,
     ref_vlm_forward,
 )
 
@@ -302,6 +303,109 @@ def test_visual_llm_end_to_end_image_and_tokens_cpu_and_metal(tmp_path: Path) ->
     ref = ref_vlm_forward(cfg, load_safetensors(hf_dir), rgb_img, text_toks)
     cpu_logits = _run_sel2metal(res.sel_path, res.npz_path, "cpu", {"Patches": patches, "Toks": full_toks}, tmp_path)
     assert cpu_logits.shape == (ni + nt, v)
+    assert np.max(np.abs(cpu_logits - ref)) < 5e-6
+    if "metal-f32" in BACKENDS:
+        gpu_logits = _run_sel2metal(res.sel_path, res.npz_path, "metal-f32", {"Patches": patches, "Toks": full_toks}, tmp_path)
+        assert np.max(np.abs(gpu_logits - ref)) < 5e-5
+
+
+def test_smolvlm_idefics3_pixel_shuffle_cpu_and_metal(tmp_path: Path) -> None:
+    rng = np.random.default_rng(606)
+    img_size, patch_size, channels, sf = 16, 4, 3, 2  # 4x4=16 patches -> 2x2=4 shuffled visual tokens!
+    ni = (img_size // patch_size) ** 2
+    nv = ni // (sf * sf)
+    dv, nhv, dhv, nvl = 16, 2, 32, 2
+    # Mirror SmolVLM-256M ratios (NH=6, NKV=2 -> NG=3, rope_theta=100000, untied lm_head)
+    dm, nh, nkv, dk, dh, nl, v, nt = 24, 6, 2, 4, 48, 2, 42, 5
+
+    cfg = {
+        "architectures": ["Idefics3ForConditionalGeneration"],
+        "model_type": "idefics3",
+        "scale_factor": sf,
+        "tie_word_embeddings": False,
+        "vision_config": {
+            "hidden_size": dv,
+            "num_attention_heads": nhv,
+            "intermediate_size": dhv,
+            "num_hidden_layers": nvl,
+            "image_size": img_size,
+            "patch_size": patch_size,
+            "num_channels": channels,
+            "hidden_act": "gelu_pytorch_tanh",
+            "layer_norm_eps": 1e-6,
+        },
+        "text_config": {
+            "hidden_size": dm,
+            "num_attention_heads": nh,
+            "num_key_value_heads": nkv,
+            "head_dim": dk,
+            "intermediate_size": dh,
+            "num_hidden_layers": nl,
+            "vocab_size": v,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 100000.0,
+            "tie_word_embeddings": False,
+        },
+    }
+
+    w: Dict[str, np.ndarray] = {
+        "model.vision_model.embeddings.patch_embedding.weight": _rand(rng, dv, channels, patch_size, patch_size),
+        "model.vision_model.embeddings.patch_embedding.bias": _rand(rng, dv, scale=0.05),
+        "model.vision_model.embeddings.position_embedding.weight": _rand(rng, ni, dv),
+        "model.vision_model.post_layernorm.weight": 1.0 + _rand(rng, dv, scale=0.05),
+        "model.vision_model.post_layernorm.bias": _rand(rng, dv, scale=0.05),
+        "model.connector.modality_projection.proj.weight": _rand(rng, dm, (sf * sf) * dv),
+        "model.text_model.embed_tokens.weight": _rand(rng, v, dm),
+        "model.text_model.norm.weight": 1.0 + _rand(rng, dm, scale=0.05),
+        "lm_head.weight": _rand(rng, v, dm),
+    }
+    for l in range(nvl):
+        lp = f"model.vision_model.encoder.layers.{l}."
+        w[f"{lp}layer_norm1.weight"] = 1.0 + _rand(rng, dv, scale=0.05)
+        w[f"{lp}layer_norm1.bias"] = _rand(rng, dv, scale=0.05)
+        w[f"{lp}self_attn.q_proj.weight"] = _rand(rng, dv, dv)
+        w[f"{lp}self_attn.q_proj.bias"] = _rand(rng, dv, scale=0.05)
+        w[f"{lp}self_attn.k_proj.weight"] = _rand(rng, dv, dv)
+        w[f"{lp}self_attn.k_proj.bias"] = _rand(rng, dv, scale=0.05)
+        w[f"{lp}self_attn.v_proj.weight"] = _rand(rng, dv, dv)
+        w[f"{lp}self_attn.v_proj.bias"] = _rand(rng, dv, scale=0.05)
+        w[f"{lp}self_attn.out_proj.weight"] = _rand(rng, dv, dv)
+        w[f"{lp}self_attn.out_proj.bias"] = _rand(rng, dv, scale=0.05)
+        w[f"{lp}layer_norm2.weight"] = 1.0 + _rand(rng, dv, scale=0.05)
+        w[f"{lp}layer_norm2.bias"] = _rand(rng, dv, scale=0.05)
+        w[f"{lp}mlp.fc1.weight"] = _rand(rng, dhv, dv)
+        w[f"{lp}mlp.fc1.bias"] = _rand(rng, dhv, scale=0.05)
+        w[f"{lp}mlp.fc2.weight"] = _rand(rng, dv, dhv)
+        w[f"{lp}mlp.fc2.bias"] = _rand(rng, dv, scale=0.05)
+
+    for l in range(nl):
+        lp = f"model.text_model.layers.{l}."
+        w[f"{lp}input_layernorm.weight"] = 1.0 + _rand(rng, dm, scale=0.05)
+        w[f"{lp}self_attn.q_proj.weight"] = _rand(rng, nh * dk, dm)
+        w[f"{lp}self_attn.k_proj.weight"] = _rand(rng, nkv * dk, dm)
+        w[f"{lp}self_attn.v_proj.weight"] = _rand(rng, nkv * dk, dm)
+        w[f"{lp}self_attn.o_proj.weight"] = _rand(rng, dm, nh * dk)
+        w[f"{lp}post_attention_layernorm.weight"] = 1.0 + _rand(rng, dm, scale=0.05)
+        w[f"{lp}mlp.gate_proj.weight"] = _rand(rng, dh, dm)
+        w[f"{lp}mlp.up_proj.weight"] = _rand(rng, dh, dm)
+        w[f"{lp}mlp.down_proj.weight"] = _rand(rng, dm, dh)
+
+    hf_dir = tmp_path / "hf_smolvlm"
+    hf_dir.mkdir()
+    (hf_dir / "config.json").write_text(json.dumps(cfg))
+    save_safetensors_file(hf_dir / "model.safetensors", w, bf16=True)
+
+    res = ingest_model(hf_dir, tmp_path / "out_smolvlm", seq_len=nt)
+    assert res.family == "smolvlm"
+
+    rgb_img = rng.uniform(-1.0, 1.0, size=(img_size, img_size, channels)).astype(np.float32)
+    text_toks = rng.integers(0, v, size=(nt,), dtype=np.int32)
+    full_toks = np.concatenate([np.zeros((nv,), dtype=np.int32), text_toks])
+    patches = patchify_image(rgb_img, patch_size=patch_size)
+
+    ref = ref_smolvlm_forward(cfg, load_safetensors(hf_dir), rgb_img, text_toks)
+    cpu_logits = _run_sel2metal(res.sel_path, res.npz_path, "cpu", {"Patches": patches, "Toks": full_toks}, tmp_path)
+    assert cpu_logits.shape == (nv + nt, v)
     assert np.max(np.abs(cpu_logits - ref)) < 5e-6
     if "metal-f32" in BACKENDS:
         gpu_logits = _run_sel2metal(res.sel_path, res.npz_path, "metal-f32", {"Patches": patches, "Toks": full_toks}, tmp_path)
