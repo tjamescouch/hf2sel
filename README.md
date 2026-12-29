@@ -1,15 +1,28 @@
 # hf2sel
 
-Ingest Hugging Face (`config.json` + `*.safetensors`) LLMs & Visual LLMs into a ~25–53 line
-differentiable IR (`model.sel` + `tensors.npz`, [Selection Calculus](https://github.com/tjamescouch/sel)),
-lowered AST-to-AST to Metal, CUDA, WebGPU, CPU, or RTL hardware — zero PyTorch required.
+Ingest Hugging Face (`config.json` + `*.safetensors`) LLMs & Visual LLMs into a **26–53 line** differentiable [Selection Calculus (`.sel`)](https://github.com/tjamescouch/sel) program + flat tensor archive — lowered AST-to-AST by [`sel2metal`](https://github.com/tjamescouch/sel2metal) to **Metal, CUDA, WebGPU, CPU, or RTL hardware** with **zero PyTorch**.
 
-Give `hf2sel` an open-weights LLM or Visual LLM directory (or HuggingFace Hub repo ID) and it
-emits two files ready for `sel2metal` on Metal, CUDA, WebGPU, or CPU:
+```mermaid
+flowchart LR
+    HF["Hugging Face Checkpoint<br/>config.json + *.safetensors<br/>(F32 / F16 / BF16 shards)"]
+    ING["hf2sel<br/>Zero-PyTorch Ingester<br/>Tied Em · RoPE · Pixel-Shuffle"]
+    IR["Portable Differentiable IR<br/>26–53 line model.sel<br/>+ tensors.safetensors / .npz"]
+    COMP["sel2metal<br/>Tensor SSA + Symbolic VJP<br/>+ Fused FlashAttention"]
+    MTL["Apple Metal<br/>metal-f32 / df64"]
+    CUDA["NVIDIA CUDA<br/>f64 / f32 / cuda-tc"]
+    WEB["WebGPU & CPU<br/>WGSL · Accelerate · OpenBLAS"]
+    RTL["Silicon RTL<br/>sel2rtl Verilog-2005"]
 
-1. **`model.sel`** — the complete architecture in 25–53 lines of Selection Calculus (with automatic tied `Em` token/LM-head embeddings when `tie_word_embeddings` is enabled).
-2. **`tensors.npz` or `tensors.safetensors`** (`--format safetensors`) — all weights (`p::...`, including `BF16` / `F16` / `F32` safetensors shards),
-   RoPE tables, pixel-shuffle selectors, and dimensions, `mmap`-loaded directly by `sel2metal`.
+    HF --> ING --> IR --> COMP
+    COMP --> MTL
+    COMP --> CUDA
+    COMP --> WEB
+    IR -.-> RTL
+```
+
+---
+
+## Quickstart
 
 ```sh
 pip install -e ".[hub]"
@@ -17,60 +30,59 @@ python3 -m hf2sel HuggingFaceTB/SmolVLM-256M-Instruct -o ./smolvlm_sel --seq-len
 sel2metal run ./smolvlm_sel/model.sel logits --data ./smolvlm_sel/tensors.safetensors --backend metal-f32 --out ./logits.npz
 ```
 
+---
+
 ## Canonical `.sel` Model Library
 
 | Template | Lines | Families Covered | Primitives |
-| --- | --- | --- | --- |
-| `hf2sel/templates/gpt2.sel` | 27 | GPT-2 (`Conv1D` & `Linear`) | Learned `PosEnc`, affine `LayerNorm`, causal `MHA`, exact `erf` `GELU` |
+| :--- | ---: | :--- | :--- |
+| `hf2sel/templates/gpt2.sel` | 27 | GPT-2 (`Conv1D` & `Linear`) | Learned `PosEnc`, affine `LayerNorm`, causal `MHA`, exact `erf` `GELU`, tied `Em` |
 | `hf2sel/templates/llama.sel` | 26 | Llama 2/3, Mistral, SmolLM2, Qwen2 / Qwen2.5 | `RMSNorm`, half-split `RoPE`, `GQA` (`NH / NKV`), optional QKV bias, `SwiGLU` |
 | `hf2sel/templates/gemma.sel` | 26 | Gemma 1 / Gemma 2 | $\sqrt{d_m}$ embed scale, $(1 + w)$ `RMSNorm`, `RoPE`, `GQA`, `GeGLU` |
-| `hf2sel/templates/vlm.sel` | 50 | LLaVA / PaliGemma Visual LLMs | Bidirectional `ViT/SigLIP` patch tower + 2-layer `GELU` connector + causal `RoPE-GQA-SwiGLU` decoder |
-| `hf2sel/templates/smolvlm.sel` | 53 | **SmolVLM-256M / 500M / 2.2B** (`Idefics3`, Apache-2.0) | `SigLIP` `tanh`-`GELU` tower + `4x4` `pixel_shuffle` (`1024 -> 64` visual tokens) + no-bias linear connector + `RoPE-GQA-SwiGLU` decoder |
+| `hf2sel/templates/vlm.sel` | 50 | LLaVA / PaliGemma Visual LLMs | Bidirectional `ViT/SigLIP` patch tower + 2-layer `GELU` connector + causal `RoPE-GQA-SwiGLU` |
+| `hf2sel/templates/smolvlm.sel` | 53 | **SmolVLM-256M / 500M / 2.2B** (`Idefics3`, Apache-2.0) | `SigLIP` `tanh`-`GELU` tower + `4×4` `pixel_shuffle` (`1024 → 64`) + linear connector + `RoPE-GQA-SwiGLU` |
 
-## Quickstart: Ingesting & Running `SmolVLM-256M-Instruct` (Apache-2.0)
+---
 
-`HuggingFaceTB/SmolVLM-256M-Instruct` (`apache-2.0`, built on `SmolLM2-135M-Instruct` + `siglip-base-patch16-512`)
-encodes a `512x512` RGB frame into `32 x 32 = 1024` patches (`16x16`), folds each `4x4` spatial block via
-`pixel_shuffle(scale_factor=4)` into **64 visual tokens**, projects `12288 -> 576`, and runs 30 GQA-SwiGLU layers (`NH=9, NKV=3, DK=64`):
+## Apple M3 Ultra Benchmarks (Forward + Backward + Adam, `float32`, `L = 64`)
+
+Measured on identical `float32` tensors ingested from `safetensors` (`||logits||₂` verified across all four engines to 5–7 digits):
+
+| Engine | Backend (M3 Ultra) | SmolVLM (`20.7M`, `52`-line `.sel`) | Real HF `GPT-2` (`123.7M` tied, `27`-line `.sel`) | Relative Speed |
+| :--- | :--- | ---: | ---: | :--- |
+| **Apple MLX `0.30.5`** | Metal GPU (`f32`) | **`16.51 ms/step`** | **`43.41 ms/step`** | `1.00×` baseline |
+| **`hf2sel → sel2metal`** | Metal GPU (`metal-f32`, fused FlashAttn) | **`24.71 ms/step`** | **`72.10 ms/step`** | **`~60–67%` of MLX** (zero Python) |
+| **PyTorch `2.7.1`** | Apple `mps` GPU (`f32`) | `98.44 ms/step` | `87.93 ms/step` | `sel2metal` is **`1.22×–3.98×` faster** |
+| **JAX `0.12.2`** | XLA 32-core CPU (`f32`)\* | `26.26 ms/step` | `118.40 ms/step` | `sel2metal` is **`1.06×–1.64×` faster** |
+
+*\*`jax-metal` is unsupported on Python 3.13 + JAX 0.12; PyTorch/MLX baselines ran explicit attention to match `.sel` op-for-op. Full cold-start overhead, `mmap` timings, caveats, and remaining compiler bottlenecks are documented honestly in **[`docs/BENCHMARK.md`](docs/BENCHMARK.md)**.*
+
+---
+
+## Python API: Multimodal `SmolVLM-256M-Instruct`
 
 ```python
-import subprocess
-import numpy as np
+import subprocess, numpy as np
 from hf2sel import ingest_model, patchify_image
 
-# 1. Download (or point at a local checkout) and emit smolvlm_sel/{model.sel, tensors.npz}
 res = ingest_model("HuggingFaceTB/SmolVLM-256M-Instruct", "./smolvlm_sel", seq_len=64)
-print(res.family, res.param_count, res.dims)  # smolvlm, ~256M params, NV=64 visual tokens
-
-# 2. Patchify a normalized (512, 512, 3) float32 RGB frame into (1024, 768) patches
-rgb = np.zeros((512, 512, 3), dtype=np.float32)
-patches = patchify_image(rgb, patch_size=16)
-
-# 3. Pack 64 leading image-slot placeholders + 64 text token IDs (total L = 128)
-text_ids = np.ones((64,), dtype=np.int32)
-full_toks = np.concatenate([np.zeros((res.dims["NV"],), dtype=np.int32), text_ids])
+patches = patchify_image(np.zeros((512, 512, 3), dtype=np.float32), patch_size=16)  # (1024, 768)
+full_toks = np.concatenate([np.zeros((res.dims["NV"],), dtype=np.int32), np.ones((64,), dtype=np.int32)])
 
 with np.load(res.npz_path, allow_pickle=False) as z:
     payload = {k: z[k] for k in z.files}
-payload["Patches"] = patches
-payload["Toks"] = full_toks
+payload.update({"Patches": patches, "Toks": full_toks})
 np.savez("./smolvlm_sel/run_in.npz", **payload)
 
-# 4. Run inference (or `fit` backpropagation) directly on sel2metal (metal-f32, cuda-tc, or cpu)
-subprocess.run(
-    ["sel2metal", "run", str(res.sel_path), "logits", "--data", "./smolvlm_sel/run_in.npz", "--backend", "metal-f32", "--out", "./smolvlm_sel/logits.npz"],
-    check=True,
-)
+subprocess.run(["sel2metal", "run", str(res.sel_path), "logits", "--data", "./smolvlm_sel/run_in.npz",
+                "--backend", "metal-f32", "--out", "./smolvlm_sel/logits.npz"], check=True)
 ```
 
-## Verification
+---
 
-`tests/test_hf2sel.py` builds `F32` and `BF16` safetensors fixtures across all five templates
-(`gpt2`, `llama` GQA, `qwen2` biased GQA + tied embeddings, `gemma`, LLaVA `vlm`, and
-`smolvlm` `Idefics3` pixel-shuffle with 2D RGB images), executes the emitted `model.sel` + `tensors.npz`
-through `sel2metal` on both `cpu` (`float64`) and `metal-f32` (Apple GPU), and verifies every
-logit tensor against an independent reference (`tests/reference_hf.py`) to `< 5e-6` on CPU and `< 5e-5` on GPU.
+## Verification, Specification & License
 
-## Benchmarks & Honest Tradeoffs
-
-See [`docs/BENCHMARK.md`](docs/BENCHMARK.md) for measured M3 Ultra wall-clock benchmarks (`hf2sel → sel2metal` vs. Apple MLX, PyTorch MPS, and `jax.jit`), methodology caveats, and current compiler bottlenecks.
+- **Differential Parity (`tests/test_hf2sel.py`)**: Synthesizes `F32` and `BF16` `safetensors` fixtures across all five families (`gpt2`, `llama`, `qwen2`, `gemma`, `vlm`, `smolvlm`), executes `model.sel` + `tensors.npz` through `sel2metal` (`cpu` `float64` & `metal-f32`), and checks every logit tensor against `tests/reference_hf.py` (`< 5e-6` CPU, `< 5e-5` GPU).
+- **[`owl/product.md`](owl/product.md)** — declarative OWL system specification.
+- **[`docs/BENCHMARK.md`](docs/BENCHMARK.md)** — full M3 Ultra benchmark numbers, methodology caveats, and compiler roadmap.
+- **License**: [MIT](LICENSE).
