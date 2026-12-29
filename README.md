@@ -69,3 +69,7 @@ subprocess.run(
 `smolvlm` `Idefics3` pixel-shuffle with 2D RGB images), executes the emitted `model.sel` + `tensors.npz`
 through `sel2metal` on both `cpu` (`float64`) and `metal-f32` (Apple GPU), and verifies every
 logit tensor against an independent reference (`tests/reference_hf.py`) to `< 5e-6` on CPU and `< 5e-5` on GPU.
+
+## Benchmarks & Honest Tradeoffs
+
+See [`docs/BENCHMARK.md`](docs/BENCHMARK.md) for measured M3 Ultra wall-clock benchmarks (`hf2sel → sel2metal` vs. Apple MLX, PyTorch MPS, and `jax.jit`), methodology caveats, and current compiler bottlenecks.
