@@ -22,7 +22,7 @@ from tests.reference_hf import (
 SEL2METAL = Path(
     os.environ.get(
         "SEL2METAL",
-        "/Users/jamescouch/dev/sel2rtl/.claude/worktrees/sel2metal/build/sel2metal",
+        "/Users/jamescouch/dev/sel2metal/build/sel2metal",
     )
 )
 BACKENDS = [
@@ -421,3 +421,64 @@ def test_smolvlm_idefics3_pixel_shuffle_cpu_and_metal(tmp_path: Path, tie: bool)
     if "metal-f32" in BACKENDS:
         gpu_logits = _run_sel2metal(res.sel_path, res.npz_path, "metal-f32", {"Patches": patches, "Toks": full_toks}, tmp_path)
         assert np.max(np.abs(gpu_logits - ref)) < 5e-5
+
+
+def test_direct_safetensors_mmap_loading_in_sel2metal(tmp_path: Path) -> None:
+    """Verify sel2metal natively mmaps F32 & BF16 .safetensors emitted by hf2sel without .npz."""
+    rng = np.random.default_rng(808)
+    dm, nh, nkv, dk, dh, nl, v, seq_len = 32, 4, 2, 8, 64, 2, 48, 12
+    cfg = {
+        "model_type": "llama",
+        "hidden_size": dm,
+        "num_attention_heads": nh,
+        "num_key_value_heads": nkv,
+        "intermediate_size": dh,
+        "num_hidden_layers": nl,
+        "vocab_size": v,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": True,
+    }
+    w: Dict[str, np.ndarray] = {
+        "model.embed_tokens.weight": _rand(rng, v, dm),
+        "model.norm.weight": 1.0 + _rand(rng, dm, scale=0.05),
+    }
+    for l in range(nl):
+        lp = f"model.layers.{l}."
+        w[f"{lp}input_layernorm.weight"] = 1.0 + _rand(rng, dm, scale=0.05)
+        w[f"{lp}self_attn.q_proj.weight"] = _rand(rng, nh * dk, dm)
+        w[f"{lp}self_attn.k_proj.weight"] = _rand(rng, nkv * dk, dm)
+        w[f"{lp}self_attn.v_proj.weight"] = _rand(rng, nkv * dk, dm)
+        w[f"{lp}self_attn.o_proj.weight"] = _rand(rng, dm, nh * dk)
+        w[f"{lp}post_attention_layernorm.weight"] = 1.0 + _rand(rng, dm, scale=0.05)
+        w[f"{lp}mlp.gate_proj.weight"] = _rand(rng, dh, dm)
+        w[f"{lp}mlp.up_proj.weight"] = _rand(rng, dh, dm)
+        w[f"{lp}mlp.down_proj.weight"] = _rand(rng, dm, dh)
+
+    hf_dir = tmp_path / "hf_st"
+    hf_dir.mkdir()
+    (hf_dir / "config.json").write_text(json.dumps(cfg))
+    save_safetensors_file(hf_dir / "model.safetensors", w)
+
+    res = ingest_model(hf_dir, tmp_path / "out_st", seq_len=seq_len, emit_npz=False, emit_safetensors=True)
+    assert res.safetensors_path is not None and res.safetensors_path.is_file()
+    assert not (tmp_path / "out_st" / "tensors.npz").exists()
+
+    toks = rng.integers(0, v, size=(seq_len,), dtype=np.int32)
+    payload = load_safetensors(res.safetensors_path)
+    payload["Toks"] = toks
+    run_st = tmp_path / "run_in.safetensors"
+    save_safetensors_file(run_st, payload)
+
+    ref = ref_llama_or_gemma_forward(cfg, load_safetensors(hf_dir), toks, gemma=False)
+    for backend, tol in [("cpu", 5e-6)] + ([("metal-f32", 5e-5)] if "metal-f32" in BACKENDS else []):
+        out_npz = tmp_path / f"st_out_{backend}.npz"
+        proc = subprocess.run(
+            [str(SEL2METAL), "run", str(res.sel_path), "logits", "--data", str(run_st), "--backend", backend, "--out", str(out_npz)],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"sel2metal --data .safetensors failed ({backend}):\n{proc.stderr}"
+        with np.load(out_npz, allow_pickle=False) as z:
+            got = np.asarray(z["logits"], dtype=np.float64)
+        assert np.max(np.abs(got - ref)) < tol

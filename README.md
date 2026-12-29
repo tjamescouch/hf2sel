@@ -7,14 +7,14 @@ lowered AST-to-AST to Metal, CUDA, WebGPU, CPU, or RTL hardware — zero PyTorch
 Give `hf2sel` an open-weights LLM or Visual LLM directory (or HuggingFace Hub repo ID) and it
 emits two files ready for `sel2metal` on Metal, CUDA, WebGPU, or CPU:
 
-1. **`model.sel`** — the complete architecture in 25–53 lines of Selection Calculus.
-2. **`tensors.npz`** — all weights (`p::...`, including `BF16` / `F16` / `F32` safetensors shards),
-   RoPE tables, pixel-shuffle selectors, and dimensions.
+1. **`model.sel`** — the complete architecture in 25–53 lines of Selection Calculus (with automatic tied `Em` token/LM-head embeddings when `tie_word_embeddings` is enabled).
+2. **`tensors.npz` or `tensors.safetensors`** (`--format safetensors`) — all weights (`p::...`, including `BF16` / `F16` / `F32` safetensors shards),
+   RoPE tables, pixel-shuffle selectors, and dimensions, `mmap`-loaded directly by `sel2metal`.
 
 ```sh
 pip install -e ".[hub]"
-python3 -m hf2sel HuggingFaceTB/SmolVLM-256M-Instruct -o ./smolvlm_sel --seq-len 128
-sel2metal run ./smolvlm_sel/model.sel logits --data ./smolvlm_sel/tensors.npz --backend metal-f32 --out ./logits.npz
+python3 -m hf2sel HuggingFaceTB/SmolVLM-256M-Instruct -o ./smolvlm_sel --seq-len 128 --format safetensors
+sel2metal run ./smolvlm_sel/model.sel logits --data ./smolvlm_sel/tensors.safetensors --backend metal-f32 --out ./logits.npz
 ```
 
 ## Canonical `.sel` Model Library

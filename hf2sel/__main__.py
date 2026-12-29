@@ -18,15 +18,24 @@ def main() -> None:
     ap.add_argument("-o", "--out", required=True, help="Output directory for model.sel and tensors.npz")
     ap.add_argument("--seq-len", type=int, default=64, help="Token sequence length L (or text token length NT for VLM)")
     ap.add_argument("--family", choices=["gpt2", "llama", "gemma", "vlm", "smolvlm"], default=None, help="Override detected family")
+    ap.add_argument("--format", choices=["npz", "safetensors", "both"], default="npz", help="Weight archive format (sel2metal supports mmap .safetensors & .npz)")
     args = ap.parse_args()
 
-    res = ingest_model(args.source, Path(args.out), seq_len=args.seq_len, family=args.family)
+    res = ingest_model(
+        args.source,
+        Path(args.out),
+        seq_len=args.seq_len,
+        family=args.family,
+        emit_npz=(args.format in ("npz", "both")),
+        emit_safetensors=(args.format in ("safetensors", "both")),
+    )
     print(
         json.dumps(
             {
                 "family": res.family,
                 "sel": str(res.sel_path),
-                "npz": str(res.npz_path),
+                "npz": str(res.npz_path) if args.format in ("npz", "both") else None,
+                "safetensors": str(res.safetensors_path) if res.safetensors_path else None,
                 "parameters": res.param_count,
                 "dims": res.dims,
             },

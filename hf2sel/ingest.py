@@ -21,12 +21,14 @@ class IngestResult:
     npz_path: Path
     param_count: int
     dims: Dict[str, Any]
+    safetensors_path: Optional[Path] = None
 
 
 def _decode_safetensors_buffer(raw: memoryview, dtype_tag: str, shape: Tuple[int, ...]) -> np.ndarray:
     """Decode F64 / F32 / F16 / BF16 / I64 / I32 safetensors slices using pure NumPy (zero PyTorch)."""
     if dtype_tag == "F64":
-        return np.frombuffer(raw, dtype="<f8").reshape(shape).astype(np.float32)
+        arr64 = np.frombuffer(raw, dtype="<f8").reshape(shape).copy()
+        return arr64 if len(shape) == 0 else arr64.astype(np.float32)
     if dtype_tag == "F32":
         return np.frombuffer(raw, dtype="<f4").reshape(shape).copy()
     if dtype_tag == "F16":
@@ -86,13 +88,27 @@ def load_safetensors(model_dir_or_file: Path) -> Dict[str, np.ndarray]:
 
 
 def save_safetensors_file(path: Path, tensors: Mapping[str, np.ndarray], *, bf16: bool = False) -> None:
-    """Write a `.safetensors` file (F32 or BF16) — handy for unit tests and lightweight exports."""
+    """Write a `.safetensors` file (`F64` scalars, `I32`/`I64` indices, `F32`/`BF16` weights) directly consumable by `sel2metal --data`."""
     header: Dict[str, Any] = {}
     chunks = []
     offset = 0
     for k, arr in tensors.items():
-        a = np.ascontiguousarray(arr)
-        if bf16 and np.issubdtype(a.dtype, np.floating):
+        arr_np = np.asarray(arr)
+        a = arr_np if arr_np.ndim == 0 else np.ascontiguousarray(arr_np)
+        if np.issubdtype(a.dtype, np.signedinteger):
+            if a.dtype == np.int64:
+                raw = a.astype("<i8").tobytes()
+                dtype_tag = "I64"
+            else:
+                raw = a.astype("<i4").tobytes()
+                dtype_tag = "I32"
+        elif np.issubdtype(a.dtype, np.unsignedinteger) or a.dtype == np.bool_:
+            raw = a.astype(np.uint8).tobytes()
+            dtype_tag = "U8"
+        elif a.dtype == np.float64 and a.ndim == 0:
+            raw = a.astype("<f8").tobytes()
+            dtype_tag = "F64"
+        elif bf16 and np.issubdtype(a.dtype, np.floating):
             f32 = a.astype(np.float32)
             # Round-to-nearest-even BF16 conversion
             u32 = f32.view(np.uint32)
@@ -780,8 +796,10 @@ def ingest_model(
     seq_len: int = 32,
     family: Optional[str] = None,
     dtype=np.float32,
+    emit_safetensors: bool = False,
+    emit_npz: bool = True,
 ) -> IngestResult:
-    """Ingest a local HuggingFace directory (or HF Hub repo ID) into `<out_dir>/model.sel` + `<out_dir>/tensors.npz`."""
+    """Ingest a local HuggingFace directory (or HF Hub repo ID) into `<out_dir>/model.sel` + `tensors.npz` / `tensors.safetensors`."""
     src_str = str(source)
     src_path = Path(src_str).expanduser()
     if not src_path.exists() and "/" in src_str:
@@ -816,12 +834,23 @@ def ingest_model(
     out_p.mkdir(parents=True, exist_ok=True)
     sel_dst = out_p / "model.sel"
     npz_dst = out_p / "tensors.npz"
+    st_dst = (out_p / "tensors.safetensors") if emit_safetensors else None
     tied = bool(dims.get("tied_embeddings", False))
     sel_dst.write_text(_render_sel_template(fam, tied=tied), encoding="utf-8")
-    np.savez(npz_dst, **payload)
+    if emit_npz:
+        np.savez(npz_dst, **payload)
+    if st_dst is not None:
+        save_safetensors_file(st_dst, payload)
 
     param_count = int(sum(arr.size for k, arr in payload.items() if k.startswith("p::")))
-    return IngestResult(family=fam, sel_path=sel_dst, npz_path=npz_dst, param_count=param_count, dims=dims)
+    return IngestResult(
+        family=fam,
+        sel_path=sel_dst,
+        npz_path=npz_dst if emit_npz else (st_dst or npz_dst),
+        param_count=param_count,
+        dims=dims,
+        safetensors_path=st_dst,
+    )
 
 
 def _shift_layer_indices(payload: Dict[str, np.ndarray], prefixes: Tuple[str, ...], nl: int) -> Dict[str, np.ndarray]:
