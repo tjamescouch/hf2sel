@@ -1,37 +1,37 @@
 # sel-templates
 
-canonical 26–52 line selection calculus (`.sel`) architecture templates for the five supported transformer and vision-language families.
+canonical 26–53 line selection calculus (`.sel`) templates for the supported transformer and vision-language families.
 
 ## state
 
-- five packaged template files under `hf2sel/templates/`:
+- five packaged templates under `hf2sel/templates/`:
   - `gpt2.sel` (27 lines): learned positional encoding, affine `LayerNorm`, causal `MHA`, exact `erf` `GELU`
   - `llama.sel` (26 lines): `RMSNorm`, half-split `RoPE`, `GQA` with QKV bias slots, `SwiGLU`
-  - `gemma.sel` (26 lines): `sqrt(DM)` embedding scale, `(1 + w)` unit-offset `RMSNorm`, bias-free `RoPE-GQA`, exact `erf` `GeGLU`
-  - `vlm.sel` (50 lines): bidirectional `ViT`/`SigLIP` patch encoder, 2-layer `GELU` connector, `Iv`/`It` multimodal fusion, causal `RoPE-GQA-SwiGLU` decoder
-  - `smolvlm.sel` (52 lines): bidirectional `SigLIP` `tanh`-`GELU` tower, `Ps` `pixel_shuffle` + bias-free linear connector `Wc`, `Iv`/`It` fusion, causal `RoPE-GQA-SwiGLU` decoder
-- rendered `model.sel` output tailored for tied (`Em`) or untied (`Wo`) output logit projection
+  - `gemma.sel` (26 lines): `sqrt(DM)` embedding scale, `(1 + w)` `RMSNorm`, bias-free `RoPE-GQA`, exact `erf` `GeGLU`
+  - `vlm.sel` (50 lines): bidirectional `ViT`/`SigLIP` patch tower, 2-layer `GELU` projector, `Iv`/`It` modality fusion, causal `RoPE-GQA-SwiGLU` decoder
+  - `smolvlm.sel` (53 lines): bidirectional `SigLIP` `tanh`-`GELU` tower, `Ps` `pixel_shuffle` + linear connector `Wc`, `Iv`/`It` fusion, causal `RoPE-GQA-SwiGLU` decoder
+- rendered `model.sel` specialized for tied (`Em`) or untied (`Wo`) vocabulary projection
 
 ## capabilities
 
-- define both forward inference (`logits`) and symbolic reverse-mode training loss (`fit = @ +[i] xent(...[i], Toks[i]) / L`) in a single self-contained `.sel` file
-- express scaled dot-product attention as `E[j ~ %[j; sqrt(dk)] (M[i, j] - q . k)] v[j]` (with upper-triangular `1e9` causal penalty `M[i, j]` for decoders and `0.0` for bidirectional vision towers) so `sel2metal` fuses attention into a single tiled FlashAttention kernel
-- rewrite the output and embedding composition cleanly between tied `Em` projection (`map(\x. Em x)`) and untied `Wo[V, DM]` projection for every template family
-- compose `NL` decoder layers and `NVL` vision layers via iterated operator exponentiation `((attn >> ffn) ** NL)` [partial: `sel2metal` currently unrolls `** NL` in the AST prior to autodiff and shader codegen, incurring 14–26 s cold first compile and ~3.4 s cached CLI compile latency on 12–30 layer models]
-- express stateful `KV`-cached `O(L)` autoregressive single-token decoding [not-implemented: templates compute full-sequence `[L, DM]` prefill and training graphs]
-- declare half-precision `BF16` or `FP16` execution types inside `.sel` [not-implemented: `.sel` programs evaluate in `float64` on CPU and `float32` on GPU backends]
+- define both forward inference (`logits`) and symbolic reverse-mode training loss (`fit = @ +[i] xent(...[i], Toks[i]) / L`) in one self-contained `.sel` file
+- express scaled dot-product attention as `E[j ~ %[j; sqrt(dk)] (M[i, j] - q . k)] v[j]` (with upper-triangular `1e9` causal mask `M` on decoders and `0.0` on bidirectional vision towers) so `sel2metal` pattern-matches fused tiled FlashAttention
+- specialize output projection cleanly between tied `Em` (`map(\x. Em x)`) and untied `Wo[V, DM]` across all five templates
+- compose `NL` decoder blocks and `NVL` vision blocks via operator exponentiation `((attn >> ffn) ** NL)` [partial: `sel2metal` currently unrolls `** NL` prior to autodiff and shader emission]
+- provide a standalone single-source `siglip.sel` / `vit.sel` patch-encoder template (patch linear/conv projection inside `.sel`, `[CLS]` or MAP pooling, L2-normalized image features, and contrastive loss `@`) [not-implemented: vision-language SigLIP / ViT patch-encoder lowering to single-source .sel]
+- express stateful `KV`-cached `O(L)` single-token autoregressive decoding or sub-32-bit quantized group contractions in `.sel` [not-implemented: templates express full-sequence `[L, DM]` float graphs]
 
 ## interfaces
 
-exposes (as `sel2metal` target bindings in `model.sel`):
-- `logits` - `[L, V]` vocabulary logit tensor for `Toks` (and `Patches` on VLMs)
-- `fit` - differentiable scalar mean cross-entropy loss (`@`) over `L` positions
+exposes (in emitted `model.sel`):
+- `logits` - `[L, V]` vocabulary logit tensor
+- `fit` - differentiable scalar cross-entropy selection (`@`) over `L` tokens
 
 depends on:
-- parameter namespace (`p::*`), scalar constants (`L`, `DM`, `NL`, `V`, `EPS`/`VEPS`/`LEPS`, etc.), and auxiliary tables (`Cos`, `Sin`, `Rot`, `Ps`, `Iv`, `It`, `Toks`, `Patches`) emitted by [architecture-mapper](architecture-mapper.md)
+- `p::*` weights, 0D scalar dimensions/epsilons, and `Cos`/`Sin`/`Rot`/`Ps`/`Iv`/`It`/`Toks`/`Patches` tensors from [architecture-mapper](architecture-mapper.md)
 
 ## invariants
 
-- every rendered `model.sel` is valid Selection Calculus syntax with zero Python, C++, Metal, or CUDA target-specific code
-- 0-indexed module parameter bindings generated by `** NL` and `** NVL` match the `p::<module><idx>.<param>` keys in the emitted tensor archive one-to-one
-- when `tied_embeddings` is `True`, `Em` is declared once and reused for both input token gather and final vocabulary projection; when `False`, `out` (or `l_out`) declares an independent `Wo[V, DM]`
+- every rendered `model.sel` is valid Selection Calculus syntax with zero Python, C++, Metal, CUDA, or WGSL target code
+- 0-indexed module parameter names produced by `** NL` and `** NVL` match `p::<module><idx>.<param>` archive keys one-to-one
+- tied models declare `Em` once for both token lookup and output projection; untied models declare a separate `Wo[V, DM]`
