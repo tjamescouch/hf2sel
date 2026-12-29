@@ -1,7 +1,8 @@
 # hf2sel
 
-HuggingFace (`config.json` + `*.safetensors`) to pure [Selection Calculus](https://github.com/tjamescouch/sel)
-(`model.sel` + `tensors.npz`) — zero PyTorch required.
+Ingest Hugging Face (`config.json` + `*.safetensors`) LLMs & Visual LLMs into a ~25–53 line
+differentiable IR (`model.sel` + `tensors.npz`, [Selection Calculus](https://github.com/tjamescouch/sel)),
+lowered AST-to-AST to Metal, CUDA, WebGPU, CPU, or RTL hardware — zero PyTorch required.
 
 Give `hf2sel` an open-weights LLM or Visual LLM directory (or HuggingFace Hub repo ID) and it
 emits two files ready for `sel2metal` on Metal, CUDA, WebGPU, or CPU:

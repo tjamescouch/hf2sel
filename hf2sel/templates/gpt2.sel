@@ -1,13 +1,10 @@
--- Canonical GPT-2 Decoder (Learned PosEnc + Affine LayerNorm + Causal MHA + GELU MLP)
+-- Canonical GPT-2 Decoder (Tied Token/LM-Head Em + Learned PosEnc + Affine LayerNorm + Causal MHA + GELU MLP)
 pos = linspace(0, L - 1, L)
 M[i, j] = 1e9 * ((pos[j] - pos[i]) > 0)
 
 ln(x, w, b, eps) = w * ((x - mu) / sqrt(mean((x - mu) * (x - mu)) + eps)) + b
   where mu = mean(x)
 gelu(u) = 0.5 * u * (1.0 + erf(u / sqrt(2.0)))
-
-embed(v, n, d) ? Em[v, d], P[n, d] = \toks. y
-  where y[i: 0..n-1] = Em[toks[i]] + P[i]
 
 attn(dm, dk, nh) ? LnW[dm], LnB[dm], Wq[nh, dk, dm], bq[nh, dk], Wk[nh, dk, dm], bk[nh, dk], Wv[nh, dk, dm], bv[nh, dk], Wo[nh, dm, dk], bo[dm] = \xs. y
   where nx[i] = ln(xs[i], LnW, LnB, EPS),
@@ -19,9 +16,12 @@ attn(dm, dk, nh) ? LnW[dm], LnB[dm], Wq[nh, dk, dm], bq[nh, dk], Wk[nh, dk, dm],
 ffn(dm, dh) ? LnW[dm], LnB[dm], W1[dh, dm], b1[dh], W2[dm, dh], b2[dm] =
   map(\x. x + W2 gelu(W1 ln(x, LnW, LnB, EPS) + b1) + b2)
 
-out(dm, v) ? LnW[dm], LnB[dm], Wo[v, dm] = map(\x. Wo ln(x, LnW, LnB, EPS))
+out(dm) ? LnW[dm], LnB[dm] = map(\x. ln(x, LnW, LnB, EPS))
+trunk = ((attn(DM, DK, NH) >> ffn(DM, DH)) ** NL) >> out(DM)
+embed(v, n, d) ? Em[v, d], P[n, d] = \toks. map(\x. Em x) (trunk h)
+  where h[i: 0..n-1] = Em[toks[i]] + P[i]
 
-net = embed(V, L, DM) >> ((attn(DM, DK, NH) >> ffn(DM, DH)) ** NL) >> out(DM, V)
+net = embed(V, L, DM)
 
 fit = @ +[i] xent(net(Toks)[i], Toks[i]) / L
 logits = net(Toks)

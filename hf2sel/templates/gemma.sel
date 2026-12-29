@@ -1,12 +1,10 @@
--- Canonical Gemma Decoder (sqrt(DM) Scaled Embed + Unit-Offset RMSNorm + RoPE-GQA + GeGLU)
+-- Canonical Gemma Decoder (Tied Em w/ sqrt(DM) Input Scale + Unit-Offset RMSNorm + RoPE-GQA + GeGLU)
 pos = linspace(0, L - 1, L)
 M[i, j] = 1e9 * ((pos[j] - pos[i]) > 0)
 
 rms(x, w, eps) = (1.0 + w) * (x / sqrt(mean(x * x) + eps))
 gelu(u) = 0.5 * u * (1.0 + erf(u / sqrt(2.0)))
 rope(v, c, s) = v * c + (Rot v) * s
-
-embed(v, d) ? Em[v, d] = \toks. sqrt(d) * Em[toks]
 
 attn(dm, dk, nkv, ng) ? RmsW[dm], Wq[nkv, ng, dk, dm], Wk[nkv, dk, dm], Wv[nkv, dk, dm], Wo[nkv, ng, dm, dk] = \xs. y
   where nx[i] = rms(xs[i], RmsW, EPS),
@@ -18,9 +16,11 @@ attn(dm, dk, nkv, ng) ? RmsW[dm], Wq[nkv, ng, dk, dm], Wk[nkv, dk, dm], Wv[nkv, 
 ffn(dm, dh) ? RmsW[dm], Wg[dh, dm], Wu[dh, dm], Wd[dm, dh] =
   map(\x. (\nx. x + Wd (gelu(Wg nx) * (Wu nx))) (rms(x, RmsW, EPS)))
 
-out(dm, v) ? RmsW[dm], Wo[v, dm] = map(\x. Wo rms(x, RmsW, EPS))
+out(dm) ? RmsW[dm] = map(\x. rms(x, RmsW, EPS))
+trunk = ((attn(DM, DK, NKV, NG) >> ffn(DM, DH)) ** NL) >> out(DM)
+embed(v, d) ? Em[v, d] = \toks. map(\x. Em x) (trunk (sqrt(d) * Em[toks]))
 
-net = embed(V, DM) >> ((attn(DM, DK, NKV, NG) >> ffn(DM, DH)) ** NL) >> out(DM, V)
+net = embed(V, DM)
 
 fit = @ +[i] xent(net(Toks)[i], Toks[i]) / L
 logits = net(Toks)

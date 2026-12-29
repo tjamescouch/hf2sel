@@ -166,6 +166,92 @@ def _pick(weights: Mapping[str, np.ndarray], candidates: Iterable[str], *, requi
     return None
 
 
+def _is_tied_embeddings(
+    cfg: Mapping[str, Any],
+    lm_head: Optional[np.ndarray],
+    em: np.ndarray,
+    *,
+    top_tie: Optional[bool] = None,
+) -> bool:
+    """Determine whether `lm_head` shares storage with token embeddings `Em` (eliminating duplicate `Wo[V, DM]`)."""
+    if lm_head is None:
+        return True
+    if "tie_word_embeddings" in cfg:
+        if bool(cfg["tie_word_embeddings"]):
+            return True
+    elif top_tie is not None and bool(top_tie):
+        return True
+    return lm_head.shape == em.shape and np.array_equal(lm_head, em)
+
+
+def _render_sel_template(family: str, *, tied: bool) -> str:
+    """Render canonical `.sel` template with either tied `Em` output projection or untied `Wo[V, DM]`."""
+    src = (TEMPLATES_DIR / f"{family}.sel").read_text(encoding="utf-8")
+    if family == "gpt2":
+        if tied:
+            return src
+        return src.replace(
+            "out(dm) ? LnW[dm], LnB[dm] = map(\\x. ln(x, LnW, LnB, EPS))\n"
+            "trunk = ((attn(DM, DK, NH) >> ffn(DM, DH)) ** NL) >> out(DM)\n"
+            "embed(v, n, d) ? Em[v, d], P[n, d] = \\toks. map(\\x. Em x) (trunk h)\n"
+            "  where h[i: 0..n-1] = Em[toks[i]] + P[i]\n\n"
+            "net = embed(V, L, DM)",
+            "embed(v, n, d) ? Em[v, d], P[n, d] = \\toks. y\n"
+            "  where y[i: 0..n-1] = Em[toks[i]] + P[i]\n\n"
+            "out(dm, v) ? LnW[dm], LnB[dm], Wo[v, dm] = map(\\x. Wo ln(x, LnW, LnB, EPS))\n\n"
+            "net = embed(V, L, DM) >> ((attn(DM, DK, NH) >> ffn(DM, DH)) ** NL) >> out(DM, V)",
+        )
+    if family == "gemma":
+        if tied:
+            return src
+        return src.replace(
+            "out(dm) ? RmsW[dm] = map(\\x. rms(x, RmsW, EPS))\n"
+            "trunk = ((attn(DM, DK, NKV, NG) >> ffn(DM, DH)) ** NL) >> out(DM)\n"
+            "embed(v, d) ? Em[v, d] = \\toks. map(\\x. Em x) (trunk (sqrt(d) * Em[toks]))\n\n"
+            "net = embed(V, DM)",
+            "embed(v, d) ? Em[v, d] = \\toks. sqrt(d) * Em[toks]\n\n"
+            "out(dm, v) ? RmsW[dm], Wo[v, dm] = map(\\x. Wo rms(x, RmsW, EPS))\n\n"
+            "net = embed(V, DM) >> ((attn(DM, DK, NKV, NG) >> ffn(DM, DH)) ** NL) >> out(DM, V)",
+        )
+    if family == "llama":
+        if not tied:
+            return src
+        s = src.replace("embed(v, d) ? Em[v, d] = \\toks. Em[toks]\n\n", "")
+        return s.replace(
+            "out(dm, v) ? RmsW[dm], Wo[v, dm] = map(\\x. Wo rms(x, RmsW, EPS))\n\n"
+            "net = embed(V, DM) >> ((attn(DM, DK, NKV, NG) >> ffn(DM, DH)) ** NL) >> out(DM, V)",
+            "out(dm) ? RmsW[dm] = map(\\x. rms(x, RmsW, EPS))\n"
+            "trunk = ((attn(DM, DK, NKV, NG) >> ffn(DM, DH)) ** NL) >> out(DM)\n"
+            "embed(v, d) ? Em[v, d] = \\toks. map(\\x. Em x) (trunk Em[toks])\n\n"
+            "net = embed(V, DM)",
+        )
+    if family in ("vlm", "smolvlm"):
+        if not tied:
+            return src
+        v_enc_line = (
+            "v_enc = vision(NI, DV, PD, DKV, NHV, DHV, DM, DMP)"
+            if family == "vlm"
+            else "v_enc = vision(NI, NV, SF2, DV, PD, DKV, NHV, DHV, DM)"
+        )
+        s = src.replace("mm_fuse(v, dm) ? Em[v, dm] = \\vis toks. Iv vis + It Em[toks]\n\n", "")
+        return s.replace(
+            "l_out(dm, v) ? RmsW[dm], Wo[v, dm] = map(\\x. Wo rms(x, RmsW, LEPS))\n\n"
+            f"{v_enc_line}\n"
+            "mm_in = mm_fuse(V, DM)\n"
+            "l_dec = ((l_attn(DM, DK, NKV, NG) >> l_ffn(DM, DH)) ** NL) >> l_out(DM, V)\n\n"
+            "fit = @ +[i] xent((l_dec(mm_in(v_enc(Patches), Toks)))[i], Toks[i]) / L\n"
+            "logits = l_dec(mm_in(v_enc(Patches), Toks))",
+            "l_out(dm) ? RmsW[dm] = map(\\x. rms(x, RmsW, LEPS))\n"
+            "l_trunk = ((l_attn(DM, DK, NKV, NG) >> l_ffn(DM, DH)) ** NL) >> l_out(DM)\n"
+            "mm_fuse(v, dm) ? Em[v, dm] = \\vis toks. map(\\x. Em x) (l_trunk (Iv vis + It Em[toks]))\n\n"
+            f"{v_enc_line}\n"
+            "mm_in = mm_fuse(V, DM)\n\n"
+            "fit = @ +[i] xent((mm_in(v_enc(Patches), Toks))[i], Toks[i]) / L\n"
+            "logits = mm_in(v_enc(Patches), Toks)",
+        )
+    return src
+
+
 def detect_family(cfg: Mapping[str, Any]) -> str:
     mt = str(cfg.get("model_type", "")).lower()
     archs = " ".join(str(a).lower() for a in cfg.get("architectures", []))
@@ -264,11 +350,14 @@ def _map_gpt2(
 
     ln_f_w = _pick(w, ("transformer.ln_f.weight", "ln_f.weight")).astype(dtype)
     ln_f_b = _pick(w, ("transformer.ln_f.bias", "ln_f.bias")).astype(dtype)
-    lm_head = _pick(w, ("lm_head.weight",), required=False)
+    lm_head_raw = _pick(w, ("lm_head.weight",), required=False)
+    lm_head = lm_head_raw.astype(dtype) if lm_head_raw is not None else None
+    tied = _is_tied_embeddings(cfg, lm_head, wte)
     payload["p::out0.LnW"] = ln_f_w
     payload["p::out0.LnB"] = ln_f_b
-    payload["p::out0.Wo"] = lm_head.astype(dtype) if lm_head is not None else wte
-    return payload, {"L": seq_len, "DM": dm, "NH": nh, "DK": dk, "DH": dh, "NL": nl, "V": v}
+    if not tied:
+        payload["p::out0.Wo"] = lm_head if lm_head is not None else wte
+    return payload, {"L": seq_len, "DM": dm, "NH": nh, "DK": dk, "DH": dh, "NL": nl, "V": v, "tied_embeddings": tied}
 
 
 def _map_llama_or_gemma(
@@ -280,6 +369,7 @@ def _map_llama_or_gemma(
     dtype,
     prefix: str = "model.",
     mod_prefix: str = "",
+    top_tie: Optional[bool] = None,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
     dm = int(cfg["hidden_size"])
     nh = int(cfg["num_attention_heads"])
@@ -386,11 +476,28 @@ def _map_llama_or_gemma(
             "norm.weight",
         ),
     ).astype(dtype)
-    tie = bool(cfg.get("tie_word_embeddings", False))
-    lm_head = None if tie else _pick(w, ("lm_head.weight", "model.text_model.lm_head.weight", "language_model.lm_head.weight"), required=False)
+    lm_head_raw = _pick(
+        w,
+        ("lm_head.weight", "model.text_model.lm_head.weight", "language_model.lm_head.weight"),
+        required=False,
+    )
+    lm_head = lm_head_raw.astype(dtype) if lm_head_raw is not None else None
+    tied = _is_tied_embeddings(cfg, lm_head, em, top_tie=top_tie)
     payload[f"p::{out_mod}0.RmsW"] = norm_w
-    payload[f"p::{out_mod}0.Wo"] = lm_head.astype(dtype) if lm_head is not None else em
-    return payload, {"L": seq_len, "DM": dm, "NH": nh, "NKV": nkv, "NG": ng, "DK": dk, "DH": dh, "NL": nl, "V": v}
+    if not tied:
+        payload[f"p::{out_mod}0.Wo"] = lm_head if lm_head is not None else em
+    return payload, {
+        "L": seq_len,
+        "DM": dm,
+        "NH": nh,
+        "NKV": nkv,
+        "NG": ng,
+        "DK": dk,
+        "DH": dh,
+        "NL": nl,
+        "V": v,
+        "tied_embeddings": tied,
+    }
 
 
 def _map_vlm(
@@ -427,6 +534,7 @@ def _map_vlm(
         dtype=dtype,
         prefix="language_model.model." if "language_model.model.embed_tokens.weight" in w else "model.",
         mod_prefix="l_",
+        top_tie=cfg.get("tie_word_embeddings"),
     )
 
     vp = "vision_tower.vision_model." if "vision_tower.vision_model.embeddings.patch_embedding.weight" in w else "vision_model."
@@ -559,6 +667,7 @@ def _map_smolvlm(
         dtype=dtype,
         prefix=t_prefix,
         mod_prefix="l_",
+        top_tie=cfg.get("tie_word_embeddings"),
     )
 
     vp = (
@@ -707,7 +816,8 @@ def ingest_model(
     out_p.mkdir(parents=True, exist_ok=True)
     sel_dst = out_p / "model.sel"
     npz_dst = out_p / "tensors.npz"
-    shutil.copyfile(TEMPLATES_DIR / f"{fam}.sel", sel_dst)
+    tied = bool(dims.get("tied_embeddings", False))
+    sel_dst.write_text(_render_sel_template(fam, tied=tied), encoding="utf-8")
     np.savez(npz_dst, **payload)
 
     param_count = int(sum(arr.size for k, arr in payload.items() if k.startswith("p::")))

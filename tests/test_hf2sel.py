@@ -98,6 +98,9 @@ def test_gpt2_conv1d_cpu_and_metal(tmp_path: Path) -> None:
     save_safetensors_file(hf_dir / "model.safetensors", w)
 
     res = ingest_model(hf_dir, tmp_path / "out_gpt2", seq_len=seq_len)
+    assert res.dims["tied_embeddings"] is True
+    with np.load(res.npz_path, allow_pickle=False) as z:
+        assert "p::out0.Wo" not in z.files
     toks = rng.integers(0, v, size=(seq_len,), dtype=np.int32)
     ref = ref_gpt2_forward(cfg, load_safetensors(hf_dir), toks)
 
@@ -152,6 +155,9 @@ def test_llama_and_qwen2_gqa_safetensors(tmp_path: Path, bf16: bool, qkv_bias: b
     save_safetensors_file(hf_dir / "model.safetensors", w, bf16=bf16)
 
     res = ingest_model(hf_dir, tmp_path / "out_llama", seq_len=seq_len)
+    assert res.dims["tied_embeddings"] is tie
+    with np.load(res.npz_path, allow_pickle=False) as z:
+        assert ("p::out0.Wo" not in z.files) is tie
     toks = rng.integers(0, v, size=(seq_len,), dtype=np.int32)
     loaded_w = load_safetensors(hf_dir)
     ref = ref_llama_or_gemma_forward(cfg, loaded_w, toks, gemma=False)
@@ -309,20 +315,21 @@ def test_visual_llm_end_to_end_image_and_tokens_cpu_and_metal(tmp_path: Path) ->
         assert np.max(np.abs(gpu_logits - ref)) < 5e-5
 
 
-def test_smolvlm_idefics3_pixel_shuffle_cpu_and_metal(tmp_path: Path) -> None:
-    rng = np.random.default_rng(606)
+@pytest.mark.parametrize("tie", [False, True])
+def test_smolvlm_idefics3_pixel_shuffle_cpu_and_metal(tmp_path: Path, tie: bool) -> None:
+    rng = np.random.default_rng(606 if not tie else 707)
     img_size, patch_size, channels, sf = 16, 4, 3, 2  # 4x4=16 patches -> 2x2=4 shuffled visual tokens!
     ni = (img_size // patch_size) ** 2
     nv = ni // (sf * sf)
     dv, nhv, dhv, nvl = 16, 2, 32, 2
-    # Mirror SmolVLM-256M ratios (NH=6, NKV=2 -> NG=3, rope_theta=100000, untied lm_head)
+    # Mirror SmolVLM-256M ratios (NH=6, NKV=2 -> NG=3, rope_theta=100000, both untied and tied lm_head)
     dm, nh, nkv, dk, dh, nl, v, nt = 24, 6, 2, 4, 48, 2, 42, 5
 
     cfg = {
         "architectures": ["Idefics3ForConditionalGeneration"],
         "model_type": "idefics3",
         "scale_factor": sf,
-        "tie_word_embeddings": False,
+        "tie_word_embeddings": tie,
         "vision_config": {
             "hidden_size": dv,
             "num_attention_heads": nhv,
@@ -344,7 +351,7 @@ def test_smolvlm_idefics3_pixel_shuffle_cpu_and_metal(tmp_path: Path) -> None:
             "vocab_size": v,
             "rms_norm_eps": 1e-5,
             "rope_theta": 100000.0,
-            "tie_word_embeddings": False,
+            "tie_word_embeddings": tie,
         },
     }
 
@@ -357,8 +364,9 @@ def test_smolvlm_idefics3_pixel_shuffle_cpu_and_metal(tmp_path: Path) -> None:
         "model.connector.modality_projection.proj.weight": _rand(rng, dm, (sf * sf) * dv),
         "model.text_model.embed_tokens.weight": _rand(rng, v, dm),
         "model.text_model.norm.weight": 1.0 + _rand(rng, dm, scale=0.05),
-        "lm_head.weight": _rand(rng, v, dm),
     }
+    if not tie:
+        w["lm_head.weight"] = _rand(rng, v, dm)
     for l in range(nvl):
         lp = f"model.vision_model.encoder.layers.{l}."
         w[f"{lp}layer_norm1.weight"] = 1.0 + _rand(rng, dv, scale=0.05)
@@ -397,6 +405,9 @@ def test_smolvlm_idefics3_pixel_shuffle_cpu_and_metal(tmp_path: Path) -> None:
 
     res = ingest_model(hf_dir, tmp_path / "out_smolvlm", seq_len=nt)
     assert res.family == "smolvlm"
+    assert res.dims["tied_embeddings"] is tie
+    with np.load(res.npz_path, allow_pickle=False) as z:
+        assert ("p::l_out0.Wo" not in z.files) is tie
 
     rgb_img = rng.uniform(-1.0, 1.0, size=(img_size, img_size, channels)).astype(np.float32)
     text_toks = rng.integers(0, v, size=(nt,), dtype=np.int32)

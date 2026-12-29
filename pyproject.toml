@@ -5,8 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hf2sel"
 version = "0.1.0"
-description = "Ingest HuggingFace / safetensors LLMs & Visual LLMs into pure Selection Calculus (.sel) + tensors.npz"
+description = "Ingest Hugging Face safetensors LLMs & Visual LLMs into a 50-line differentiable IR (.sel + .npz), lowered AST-to-AST to CPU, GPU, WebGPU, or RTL hardware"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
 
