@@ -22,3 +22,7 @@ include = ["hf2sel*"]
 
 [tool.setuptools.package-data]
 hf2sel = ["templates/*.sel"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
