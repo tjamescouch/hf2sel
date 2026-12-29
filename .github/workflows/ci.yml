@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build sel2metal CPU compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential libopenblas-dev liblapack-dev zlib1g-dev
+          git clone --depth 1 https://github.com/tjamescouch/sel2metal.git /tmp/sel2metal
+          make -C /tmp/sel2metal PORTABLE=1 -j"$(nproc)" build-portable/sel2metal || make -C /tmp/sel2metal -j"$(nproc)"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[test]"
+      - name: Run differential test suite
+        run: |
+          S2M="$(find /tmp/sel2metal -maxdepth 2 -type f -name sel2metal | head -n1)"
+          SEL2METAL="$S2M" HF2SEL_BACKENDS=cpu pytest -v

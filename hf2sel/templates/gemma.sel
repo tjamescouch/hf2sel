@@ -1,0 +1,26 @@
+-- Canonical Gemma Decoder (sqrt(DM) Scaled Embed + Unit-Offset RMSNorm + RoPE-GQA + GeGLU)
+pos = linspace(0, L - 1, L)
+M[i, j] = 1e9 * ((pos[j] - pos[i]) > 0)
+
+rms(x, w, eps) = (1.0 + w) * (x / sqrt(mean(x * x) + eps))
+gelu(u) = 0.5 * u * (1.0 + erf(u / sqrt(2.0)))
+rope(v, c, s) = v * c + (Rot v) * s
+
+embed(v, d) ? Em[v, d] = \toks. sqrt(d) * Em[toks]
+
+attn(dm, dk, nkv, ng) ? RmsW[dm], Wq[nkv, ng, dk, dm], Wk[nkv, dk, dm], Wv[nkv, dk, dm], Wo[nkv, ng, dm, dk] = \xs. y
+  where nx[i] = rms(xs[i], RmsW, EPS),
+        q[kv, g, i] = rope(Wq[kv, g] nx[i], Cos[i], Sin[i]),
+        k[kv, j]    = rope(Wk[kv] nx[j], Cos[j], Sin[j]),
+        v[kv, j]    = Wv[kv] nx[j],
+        y[i] = xs[i] + +[kv: 0..nkv-1] +[g: 0..ng-1] Wo[kv, g] E[j ~ %[j; sqrt(dk)] (M[i, j] - q[kv, g, i] . k[kv, j])] v[kv, j]
+
+ffn(dm, dh) ? RmsW[dm], Wg[dh, dm], Wu[dh, dm], Wd[dm, dh] =
+  map(\x. (\nx. x + Wd (gelu(Wg nx) * (Wu nx))) (rms(x, RmsW, EPS)))
+
+out(dm, v) ? RmsW[dm], Wo[v, dm] = map(\x. Wo rms(x, RmsW, EPS))
+
+net = embed(V, DM) >> ((attn(DM, DK, NKV, NG) >> ffn(DM, DH)) ** NL) >> out(DM, V)
+
+fit = @ +[i] xent(net(Toks)[i], Toks[i]) / L
+logits = net(Toks)
