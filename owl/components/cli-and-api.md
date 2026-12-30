@@ -13,6 +13,7 @@ command-line driver and public python API for ingesting local checkpoints or hug
 - download remote Hugging Face Hub checkpoints automatically via `huggingface_hub.snapshot_download` when `source` is not a local path and contains `/`
 - write `model.sel` plus `tensors.npz` (`--format npz`), `tensors.safetensors` (`--format safetensors`), or both (`--format both`) into `<out_dir>`
 - print a single valid JSON summary (`family`, `sel`, `npz`, `safetensors`, `parameters`, `dims`) to stdout on CLI completion
+- export trained or WebGPU-fine-tuned `.sel` `p::*` archives back into drop-in Hugging Face directories (`hf2sel export <sel_dir_or_archive> -o <hf_dir> [--dtype {f32,bf16,f16}] [--push-to-hub REPO_ID]`, Python `hf2sel.export_model(...)`, and a zero-dependency browser ES module `exportSafetensorsBundle(...)` for in-browser checkpoint download from `bigbabytalk` and `hair-trigger`) [not-implemented: `hf2sel export` CLI subcommand, `export_model` Python API, and browser ES-module `.safetensors` exporter]
 - tokenize raw text strings via `tokenizer.json` or decode/resize raw `JPEG`/`PNG` files via `preprocessor_config.json` [not-implemented: callers supply `int32` token ID vectors and normalized `(H, W, C)` `float32` image arrays]
 
 ## interfaces
