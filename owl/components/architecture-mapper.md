@@ -18,6 +18,7 @@ detects supported hugging face model families from `config.json` and maps checkp
 - ingest standalone vision-language `SigLIP` and `ViT` patch-encoder checkpoints (`google/siglip-*`, `google/vit-*`, CLIP vision towers) directly to a single-source `.sel` embedding/classification program (including `[CLS]` token prepending, 2D interpolated positional embeddings, and multi-head MAP attention pooling heads) without requiring a paired causal LLM decoder [not-implemented: vision-language SigLIP / ViT patch-encoder lowering to single-source .sel]
 - detect tied word and LM-head embeddings (`tie_word_embeddings=true`, omitted `lm_head.weight`, or `lm_head.weight == Em`) across all families and omit duplicate `Wo[V, DM]` tensors
 - convert normalized `(H, W, C)` RGB arrays into `(NI, C * P * P)` patch matrices matching flattened `(C, P, P)` `Conv2d` kernels (`patchify_image`)
+- invert `p::*` parameter bindings across `gpt2`, `llama`, `gemma`, `vlm`, `smolvlm`, and native `.sel` causal transformers (`babytalk` / `bigbabytalk`) back into canonical Hugging Face `state_dict` tensor names, 4D `Conv2d` patch kernels, `Conv1D` transposes, and synthesized `config.json` schemas with exact `F32`/`BF16` round-trip bit identity when weights are unmodified [not-implemented: reverse `sel -> hf` parameter and `config.json` schema mapper]
 - map Mixture-of-Experts (`Mixtral`, `Qwen2-MoE`, `DeepSeek`), Mamba/SSM, encoder-decoder, or `trust_remote_code` architectures [not-implemented: raises `ValueError` outside the supported dense families]
 
 ## interfaces

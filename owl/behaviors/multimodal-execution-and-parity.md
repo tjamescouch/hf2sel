@@ -9,6 +9,7 @@ prepares token and image patch inputs, runs `model.sel` through `sel2metal`, and
 3. on text decoders (`gpt2`, `llama`, `gemma`), caller supplies `int32` token IDs `Toks[L]` directly.
 4. caller writes `Toks` (and `Patches` on VLMs) into the `.npz` or `.safetensors` archive and runs `sel2metal run model.sel logits --data <archive> --backend <backend> --out logits.npz` (or targets `fit` for reverse-mode AD + optimizer steps).
 5. in automated verification (`pytest`), `tests/test_hf2sel.py` synthesizes `F32` and `BF16` checkpoints across all five families (tied and untied), runs `sel2metal` on `cpu` (`float64`) and `metal-f32`, and checks elementwise `logits` against `tests/reference_hf.py` within the tolerances in [constraints.md](../constraints.md).
+6. on bidirectional round-trip verification (`hf -> sel -> hf` via [checkpoint-export](checkpoint-export.md)), exporter converts `p::*` weights back into a Hugging Face directory and confirms `0`-ulp tensor equality on unmodified `F32`/`BF16` checkpoints and `< 1e-5` forward logit parity after fine-tuning updates [not-implemented: bidirectional round-trip `hf -> sel -> hf` parity suite].
 
 ## failure modes
 
