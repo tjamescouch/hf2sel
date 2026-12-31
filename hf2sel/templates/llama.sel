@@ -1,6 +1,6 @@
 -- Canonical RoPE-GQA-SwiGLU Decoder (Llama 2/3, Mistral, SmolLM, Qwen2/2.5)
 pos = linspace(0, L - 1, L)
-M[i, j] = 1e9 * ((pos[j] - pos[i]) > 0)
+M[i, j] = 1e9 * (((pos[j] - pos[i]) > 0) + ((pos[i] - pos[j]) >= WIN))
 
 rms(x, w, eps) = w * (x / sqrt(mean(x * x) + eps))
 silu(u) = u * sigmoid(u)
@@ -22,5 +22,5 @@ out(dm, v) ? RmsW[dm], Wo[v, dm] = map(\x. Wo rms(x, RmsW, EPS))
 
 net = embed(V, DM) >> ((attn(DM, DK, NKV, NG) >> ffn(DM, DH)) ** NL) >> out(DM, V)
 
-fit = @ +[i] xent(net(Toks)[i], Toks[i]) / L
+fit = @ +[i: 0..L-2] xent(net(Toks)[i], Toks[i+1]) / (L - 1)
 logits = net(Toks)

@@ -19,6 +19,13 @@ def _gelu_tanh(x: np.ndarray) -> np.ndarray:
     return 0.5 * x * (1.0 + np.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * (x ** 3))))
 
 
+def _gpt2_gelu(cfg: Mapping[str, Any]):
+    act = str(cfg.get("activation_function", "gelu_new")).lower()
+    if act in ("gelu", "gelu_python", "gelu_accurate"):
+        return _gelu
+    return _gelu_tanh
+
+
 def _silu(x: np.ndarray) -> np.ndarray:
     return x / (1.0 + np.exp(-x))
 
@@ -41,11 +48,15 @@ def _softmax(scores: np.ndarray) -> np.ndarray:
     return e / np.sum(e, axis=-1, keepdims=True)
 
 
-def _apply_half_split_rope(x: np.ndarray, theta: float) -> np.ndarray:
+def _apply_half_split_rope(x: np.ndarray, theta: float, rope_scaling: Mapping[str, Any] | None = None) -> np.ndarray:
     # x: (L, n_heads, dk)
     l_len, _, dk = x.shape
     half = dk // 2
     inv_freq = 1.0 / (float(theta) ** (np.arange(0, dk, 2, dtype=np.float64) / float(dk)))
+    if rope_scaling:
+        from hf2sel.ingest import _apply_rope_scaling
+
+        inv_freq = _apply_rope_scaling(inv_freq, rope_scaling)
     angles = np.arange(l_len, dtype=np.float64)[:, None] * inv_freq[None, :]  # (L, half)
     cos = np.cos(angles)[:, None, :]
     sin = np.sin(angles)[:, None, :]
@@ -80,7 +91,7 @@ def ref_gpt2_forward(cfg: Mapping[str, Any], w: Mapping[str, np.ndarray], toks: 
         x = x + (ctx @ w[f"{p}attn.c_proj.weight"].astype(np.float64) + w[f"{p}attn.c_proj.bias"].astype(np.float64))
 
         nx2 = _layernorm(x, w[f"{p}ln_2.weight"].astype(np.float64), w[f"{p}ln_2.bias"].astype(np.float64), eps)
-        h = _gelu(nx2 @ w[f"{p}mlp.c_fc.weight"].astype(np.float64) + w[f"{p}mlp.c_fc.bias"].astype(np.float64))
+        h = _gpt2_gelu(cfg)(nx2 @ w[f"{p}mlp.c_fc.weight"].astype(np.float64) + w[f"{p}mlp.c_fc.bias"].astype(np.float64))
         x = x + (h @ w[f"{p}mlp.c_proj.weight"].astype(np.float64) + w[f"{p}mlp.c_proj.bias"].astype(np.float64))
 
     xf = _layernorm(x, w["transformer.ln_f.weight"].astype(np.float64), w["transformer.ln_f.bias"].astype(np.float64), eps)
@@ -104,8 +115,15 @@ def ref_llama_or_gemma_hidden(
     nl = int(cfg["num_hidden_layers"])
     eps = float(cfg.get("rms_norm_eps", 1e-6))
     theta = float(cfg.get("rope_theta", 10000.0))
+    rope_scaling = cfg.get("rope_scaling") or cfg.get("rope_parameters")
     l_len = x.shape[0]
     causal = np.triu(np.full((l_len, l_len), -1e9, dtype=np.float64), k=1)
+    window = cfg.get("sliding_window")
+    use_sliding = cfg.get("use_sliding_window")
+    if window is not None and use_sliding is not False and int(window) > 0:
+        idx = np.arange(l_len)
+        too_far = (idx[:, None] - idx[None, :]) >= int(window)
+        causal = np.where(too_far, -1e9, causal)
 
     for l in range(nl):
         lp = f"{prefix}layers.{l}."
@@ -118,8 +136,8 @@ def ref_llama_or_gemma_hidden(
             k = k + w[f"{lp}self_attn.k_proj.bias"].astype(np.float64)
             v = v + w[f"{lp}self_attn.v_proj.bias"].astype(np.float64)
 
-        q = _apply_half_split_rope(q.reshape(l_len, nh, dk), theta)
-        k = _apply_half_split_rope(k.reshape(l_len, nkv, dk), theta)
+        q = _apply_half_split_rope(q.reshape(l_len, nh, dk), theta, rope_scaling=rope_scaling)
+        k = _apply_half_split_rope(k.reshape(l_len, nkv, dk), theta, rope_scaling=rope_scaling)
         v = v.reshape(l_len, nkv, dk)
         # Repeat KV heads for GQA
         k_rep = np.repeat(k, ng, axis=1).transpose(1, 0, 2)
@@ -133,7 +151,7 @@ def ref_llama_or_gemma_hidden(
         nx2 = _rmsnorm(x, w[f"{lp}post_attention_layernorm.weight"].astype(np.float64), eps, unit_offset=gemma)
         gate = nx2 @ w[f"{lp}mlp.gate_proj.weight"].astype(np.float64).T
         up = nx2 @ w[f"{lp}mlp.up_proj.weight"].astype(np.float64).T
-        act = _gelu(gate) if gemma else _silu(gate)
+        act = _gelu_tanh(gate) if gemma else _silu(gate)
         x = x + (act * up) @ w[f"{lp}mlp.down_proj.weight"].astype(np.float64).T
 
     xf = _rmsnorm(x, w[f"{prefix}norm.weight"].astype(np.float64), eps, unit_offset=gemma)

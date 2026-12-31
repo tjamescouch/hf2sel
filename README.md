@@ -36,10 +36,10 @@ sel2metal run ./smolvlm_sel/model.sel logits --data ./smolvlm_sel/tensors.safete
 
 | Template | Lines | Families Covered | Primitives |
 | :--- | ---: | :--- | :--- |
-| `hf2sel/templates/gpt2.sel` | 27 | GPT-2 (`Conv1D` & `Linear`) | Learned `PosEnc`, affine `LayerNorm`, causal `MHA`, exact `erf` `GELU`, tied `Em` |
-| `hf2sel/templates/llama.sel` | 26 | Llama 2/3, Mistral, SmolLM2, Qwen2 / Qwen2.5 | `RMSNorm`, half-split `RoPE`, `GQA` (`NH / NKV`), optional QKV bias, `SwiGLU` |
-| `hf2sel/templates/gemma.sel` | 26 | Gemma 1 / Gemma 2 | $\sqrt{d_m}$ embed scale, $(1 + w)$ `RMSNorm`, `RoPE`, `GQA`, `GeGLU` |
-| `hf2sel/templates/vlm.sel` | 50 | LLaVA / PaliGemma Visual LLMs | Bidirectional `ViT/SigLIP` patch tower + 2-layer `GELU` connector + causal `RoPE-GQA-SwiGLU` |
+| `hf2sel/templates/gpt2.sel` | 27 | GPT-2 (`Conv1D` & `Linear`) | Learned `PosEnc`, affine `LayerNorm`, causal `MHA`, HF `gelu_new` tanh-`GELU` (exact `erf` if `activation_function=gelu`), tied `Em` |
+| `hf2sel/templates/llama.sel` | 26 | Llama 2/3, Mistral, SmolLM2, Qwen2 / Qwen2.5 | `RMSNorm`, half-split `RoPE` with `llama3` scaling, optional sliding window, `GQA` (`NH / NKV`), optional QKV bias, `SwiGLU` |
+| `hf2sel/templates/gemma.sel` | 26 | Gemma 1 | $\sqrt{d_m}$ embed scale, $(1 + w)$ `RMSNorm`, `RoPE`, `GQA`, tanh-approx `GeGLU` |
+| `hf2sel/templates/vlm.sel` | 50 | Patch-only ViT/SigLIP + Llama VLMs | Bidirectional patch tower + 2-layer `GELU` connector + causal `RoPE-GQA-SwiGLU`. Stock LLaVA (CLIP `[CLS]` / `quick_gelu` / `vision_feature_layer=-2`) and PaliGemma are rejected. |
 | `hf2sel/templates/smolvlm.sel` | 53 | **SmolVLM-256M / 500M / 2.2B** (`Idefics3`, Apache-2.0) | `SigLIP` `tanh`-`GELU` tower + `4×4` `pixel_shuffle` (`1024 → 64`) + linear connector + `RoPE-GQA-SwiGLU` |
 
 ---
@@ -82,7 +82,7 @@ subprocess.run(["sel2metal", "run", str(res.sel_path), "logits", "--data", "./sm
 
 ## Verification, Specification & License
 
-- **Differential Parity (`tests/test_hf2sel.py`)**: Synthesizes `F32` and `BF16` `safetensors` fixtures across all five families (`gpt2`, `llama`, `qwen2`, `gemma`, `vlm`, `smolvlm`), executes `model.sel` + `tensors.npz` through `sel2metal` (`cpu` `float64` & `metal-f32`), and checks every logit tensor against `tests/reference_hf.py` (`< 5e-6` CPU, `< 5e-5` GPU).
+- **Differential Parity (`tests/test_hf2sel.py`, `tests/test_regressions.py`)**: Synthesizes `F32` and `BF16` `safetensors` fixtures across the supported families (`gpt2`, `llama`, `qwen2`, `gemma`, patch-only `vlm`, `smolvlm`), executes `model.sel` + `tensors.npz` through `sel2metal` (`cpu` `float64` & `metal-f32`), and checks every logit tensor against `tests/reference_hf.py` (`< 5e-6` CPU, `< 5e-5` GPU). Training `fit` is next-token cross-entropy. Unsupported families (`gemma2`, `qwen3`, `paligemma`, `qwen2_vl`, CLIP-style LLaVA) raise `ValueError`.
 - **[`owl/product.md`](owl/product.md)** — declarative OWL system specification.
 - **[`docs/BENCHMARK.md`](docs/BENCHMARK.md)** — full M3 Ultra benchmark numbers, methodology caveats, and compiler roadmap.
 - **License**: [MIT](LICENSE).

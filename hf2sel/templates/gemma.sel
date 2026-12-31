@@ -1,9 +1,9 @@
 -- Canonical Gemma Decoder (Tied Em w/ sqrt(DM) Input Scale + Unit-Offset RMSNorm + RoPE-GQA + GeGLU)
 pos = linspace(0, L - 1, L)
-M[i, j] = 1e9 * ((pos[j] - pos[i]) > 0)
+M[i, j] = 1e9 * (((pos[j] - pos[i]) > 0) + ((pos[i] - pos[j]) >= WIN))
 
 rms(x, w, eps) = (1.0 + w) * (x / sqrt(mean(x * x) + eps))
-gelu(u) = 0.5 * u * (1.0 + erf(u / sqrt(2.0)))
+gelu(u) = 0.5 * u * (1.0 + tanh(sqrt(2.0 / pi) * (u + 0.044715 * u * u * u)))
 rope(v, c, s) = v * c + (Rot v) * s
 
 attn(dm, dk, nkv, ng) ? RmsW[dm], Wq[nkv, ng, dk, dm], Wk[nkv, dk, dm], Wv[nkv, dk, dm], Wo[nkv, ng, dm, dk] = \xs. y
@@ -22,5 +22,5 @@ embed(v, d) ? Em[v, d] = \toks. map(\x. Em x) (trunk (sqrt(d) * Em[toks]))
 
 net = embed(V, DM)
 
-fit = @ +[i] xent(net(Toks)[i], Toks[i]) / L
+fit = @ +[i: 0..L-2] xent(net(Toks)[i], Toks[i+1]) / (L - 1)
 logits = net(Toks)

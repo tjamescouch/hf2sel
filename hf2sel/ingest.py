@@ -44,6 +44,16 @@ def _decode_safetensors_buffer(raw: memoryview, dtype_tag: str, shape: Tuple[int
     raise ValueError(f"Unsupported safetensors dtype '{dtype_tag}'")
 
 
+_SAFETENSORS_DTYPE_NBYTES = {
+    "F64": 8,
+    "F32": 4,
+    "F16": 2,
+    "BF16": 2,
+    "I64": 8,
+    "I32": 4,
+}
+
+
 def load_safetensors_file(path: Path) -> Dict[str, np.ndarray]:
     """Read a single `.safetensors` file without PyTorch or `safetensors` C-extensions."""
     blob = path.read_bytes()
@@ -60,8 +70,24 @@ def load_safetensors_file(path: Path) -> Dict[str, np.ndarray]:
         if k == "__metadata__":
             continue
         start, end = info["data_offsets"]
+        if not isinstance(start, int) or not isinstance(end, int):
+            raise ValueError(f"{path}: tensor '{k}' has non-integer data_offsets {info['data_offsets']!r}")
+        if start < 0 or end < start or end > len(mv):
+            raise ValueError(
+                f"{path}: tensor '{k}' data_offsets [{start}, {end}] are outside the {len(mv)}-byte data section"
+            )
         shape = tuple(int(d) for d in info["shape"])
-        out[k] = _decode_safetensors_buffer(mv[start:end], str(info["dtype"]), shape)
+        dtype_tag = str(info["dtype"])
+        nbytes = _SAFETENSORS_DTYPE_NBYTES.get(dtype_tag)
+        if nbytes is not None:
+            expected = nbytes
+            for d in shape:
+                expected *= d
+            if end - start != expected:
+                raise ValueError(
+                    f"{path}: tensor '{k}' byte length {end - start} does not match dtype {dtype_tag} shape {shape}"
+                )
+        out[k] = _decode_safetensors_buffer(mv[start:end], dtype_tag, shape)
     return out
 
 
@@ -139,12 +165,63 @@ def save_safetensors_file(path: Path, tensors: Mapping[str, np.ndarray], *, bf16
             f.write(ch)
 
 
-def build_rope_tables(seq_len: int, head_dim: int, theta: float = 10000.0, dtype=np.float32) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _rope_scaling_dict(cfg: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    raw = cfg.get("rope_scaling")
+    if raw is None:
+        raw = cfg.get("rope_parameters")
+    if not raw:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"rope_scaling must be a mapping, got {type(raw).__name__}")
+    return raw
+
+
+def _apply_rope_scaling(inv_freq: np.ndarray, rope_scaling: Optional[Mapping[str, Any]]) -> np.ndarray:
+    """Apply supported RoPE frequency scalings. Unknown types raise instead of silently ignoring."""
+    if not rope_scaling:
+        return inv_freq
+    rope_type = str(rope_scaling.get("rope_type", rope_scaling.get("type", "default"))).lower()
+    if rope_type in ("default", "none", ""):
+        return inv_freq
+    if rope_type != "llama3":
+        raise ValueError(
+            f"Unsupported RoPE scaling type '{rope_type}'. "
+            "hf2sel currently applies unscaled RoPE or HuggingFace 'llama3' frequency scaling."
+        )
+    factor = float(rope_scaling["factor"])
+    low_freq_factor = float(rope_scaling["low_freq_factor"])
+    high_freq_factor = float(rope_scaling["high_freq_factor"])
+    old_ctx = float(rope_scaling["original_max_position_embeddings"])
+    if factor <= 0 or low_freq_factor <= 0 or high_freq_factor <= low_freq_factor or old_ctx <= 0:
+        raise ValueError(f"Invalid llama3 rope_scaling parameters: {dict(rope_scaling)}")
+    low_freq_wavelen = old_ctx / low_freq_factor
+    high_freq_wavelen = old_ctx / high_freq_factor
+    scaled = np.array(inv_freq, dtype=np.float64, copy=True)
+    for i, freq in enumerate(scaled):
+        wavelen = 2.0 * np.pi / float(freq)
+        if wavelen > low_freq_wavelen:
+            scaled[i] = freq / factor
+        elif wavelen < high_freq_wavelen:
+            scaled[i] = freq
+        else:
+            smooth = (old_ctx / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor)
+            scaled[i] = (1.0 - smooth) * freq / factor + smooth * freq
+    return scaled
+
+
+def build_rope_tables(
+    seq_len: int,
+    head_dim: int,
+    theta: float = 10000.0,
+    dtype=np.float32,
+    rope_scaling: Optional[Mapping[str, Any]] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build half-split HuggingFace Llama/Qwen/Gemma RoPE `(Cos[L, DK], Sin[L, DK], Rot[DK, DK])`."""
     if head_dim % 2 != 0:
         raise ValueError(f"RoPE head_dim must be even, got {head_dim}")
     half = head_dim // 2
     inv_freq = 1.0 / (float(theta) ** (np.arange(0, head_dim, 2, dtype=np.float64) / float(head_dim)))
+    inv_freq = _apply_rope_scaling(inv_freq, rope_scaling)
     pos = np.arange(seq_len, dtype=np.float64)[:, None]
     angles = pos * inv_freq[None, :]  # (L, half)
     ang_full = np.concatenate([angles, angles], axis=-1)  # (L, DK)
@@ -155,6 +232,18 @@ def build_rope_tables(seq_len: int, head_dim: int, theta: float = 10000.0, dtype
         rot[k, k + half] = -1.0
         rot[k + half, k] = 1.0
     return cos, sin, rot
+
+
+def _sliding_window_size(cfg: Mapping[str, Any], seq_len: int) -> int:
+    """Return the decoder attention window. `WIN = seq_len` disables extra masking."""
+    window = cfg.get("sliding_window")
+    use_sliding = cfg.get("use_sliding_window")
+    if window is None or use_sliding is False:
+        return int(seq_len)
+    window_i = int(window)
+    if window_i <= 0:
+        return int(seq_len)
+    return window_i
 
 
 def patchify_image(image_hwc: np.ndarray, patch_size: int) -> np.ndarray:
@@ -200,9 +289,11 @@ def _is_tied_embeddings(
     return lm_head.shape == em.shape and np.array_equal(lm_head, em)
 
 
-def _render_sel_template(family: str, *, tied: bool) -> str:
+def _render_sel_template(family: str, *, tied: bool, gpt2_activation: str = "gelu_new") -> str:
     """Render canonical `.sel` template with either tied `Em` output projection or untied `Wo[V, DM]`."""
     src = (TEMPLATES_DIR / f"{family}.sel").read_text(encoding="utf-8")
+    if family == "gpt2" and gpt2_activation in _GPT2_ERF_ACTS:
+        src = src.replace(_GELU_TANH, _GELU_ERF)
     if family == "gpt2":
         if tied:
             return src
@@ -255,33 +346,65 @@ def _render_sel_template(family: str, *, tied: bool) -> str:
             f"{v_enc_line}\n"
             "mm_in = mm_fuse(V, DM)\n"
             "l_dec = ((l_attn(DM, DK, NKV, NG) >> l_ffn(DM, DH)) ** NL) >> l_out(DM, V)\n\n"
-            "fit = @ +[i] xent((l_dec(mm_in(v_enc(Patches), Toks)))[i], Toks[i]) / L\n"
+            "fit = @ +[i: 0..L-2] xent((l_dec(mm_in(v_enc(Patches), Toks)))[i], Toks[i+1]) / (L - 1)\n"
             "logits = l_dec(mm_in(v_enc(Patches), Toks))",
             "l_out(dm) ? RmsW[dm] = map(\\x. rms(x, RmsW, LEPS))\n"
             "l_trunk = ((l_attn(DM, DK, NKV, NG) >> l_ffn(DM, DH)) ** NL) >> l_out(DM)\n"
             "mm_fuse(v, dm) ? Em[v, dm] = \\vis toks. map(\\x. Em x) (l_trunk (Iv vis + It Em[toks]))\n\n"
             f"{v_enc_line}\n"
             "mm_in = mm_fuse(V, DM)\n\n"
-            "fit = @ +[i] xent((mm_in(v_enc(Patches), Toks))[i], Toks[i]) / L\n"
+            "fit = @ +[i: 0..L-2] xent((mm_in(v_enc(Patches), Toks))[i], Toks[i+1]) / (L - 1)\n"
             "logits = mm_in(v_enc(Patches), Toks)",
         )
     return src
 
 
+_GELU_TANH = "gelu(u) = 0.5 * u * (1.0 + tanh(sqrt(2.0 / pi) * (u + 0.044715 * u * u * u)))"
+_GELU_ERF = "gelu(u) = 0.5 * u * (1.0 + erf(u / sqrt(2.0)))"
+_GPT2_TANH_ACTS = {"gelu_new", "gelu_pytorch_tanh", "gelu_python_tanh", "gelu_fast"}
+_GPT2_ERF_ACTS = {"gelu", "gelu_python", "gelu_accurate"}
+
+
 def detect_family(cfg: Mapping[str, Any]) -> str:
     mt = str(cfg.get("model_type", "")).lower()
     archs = " ".join(str(a).lower() for a in cfg.get("architectures", []))
+    if "gemma2" in mt or "gemma2" in archs:
+        raise ValueError(
+            "Gemma 2 checkpoints are not supported: hf2sel does not model attn/logit soft-capping, "
+            "sliding-window layer alternation, query_pre_attn_scalar, or the extra pre/post feed-forward RMSNorms."
+        )
+    if "qwen3" in mt or "qwen3" in archs:
+        raise ValueError("Qwen3 checkpoints are not supported: hf2sel does not model Qwen3 Q/K RMSNorm.")
+    if "paligemma" in mt or "paligemma" in archs:
+        raise ValueError(
+            "PaliGemma checkpoints are not supported: the decoder is Gemma, the projector is a single linear layer, "
+            "and image tokens replace placeholder IDs rather than using the vlm.sel prefix layout."
+        )
+    if "qwen2_vl" in mt or "qwen2_vl" in archs:
+        raise ValueError(
+            "Qwen2-VL checkpoints are not supported: hf2sel does not model dynamic-resolution ViT tiling or 3D M-RoPE."
+        )
     if any(tag in mt or tag in archs for tag in ("idefics3", "smolvlm")) or ("vision_config" in cfg and "scale_factor" in cfg):
         return "smolvlm"
-    if "vision_config" in cfg or any(tag in mt or tag in archs for tag in ("llava", "paligemma", "idefics", "qwen2_vl", "vlm")):
+    if "vision_config" in cfg or any(tag in mt or tag in archs for tag in ("llava", "idefics", "vlm")):
         return "vlm"
     if "gpt2" in mt or "gpt2" in archs:
         return "gpt2"
     if "gemma" in mt or "gemma" in archs:
         return "gemma"
-    if any(tag in mt or tag in archs for tag in ("llama", "mistral", "qwen2", "qwen3", "smollm")):
+    if any(tag in mt or tag in archs for tag in ("llama", "mistral", "qwen2", "smollm")):
         return "llama"
     raise ValueError(f"Unrecognized HuggingFace model_type='{mt}' architectures={cfg.get('architectures')}")
+
+
+def _gpt2_activation(cfg: Mapping[str, Any]) -> str:
+    act = str(cfg.get("activation_function", "gelu_new")).lower()
+    if act in _GPT2_TANH_ACTS or act in _GPT2_ERF_ACTS:
+        return act
+    raise ValueError(
+        f"Unsupported GPT-2 activation_function='{act}'. "
+        "Supported values: gelu_new, gelu_pytorch_tanh, gelu_fast, gelu."
+    )
 
 
 def _map_gpt2(
@@ -296,8 +419,11 @@ def _map_gpt2(
     nl = int(cfg.get("n_layer", cfg.get("num_hidden_layers")))
     v = int(cfg["vocab_size"])
     dh = int(cfg.get("n_inner") or 4 * dm)
+    if nh <= 0 or dm % nh != 0:
+        raise ValueError(f"GPT-2 n_embd={dm} must be divisible by n_head={nh}")
     dk = dm // nh
     eps = float(cfg.get("layer_norm_epsilon", 1e-5))
+    gpt2_act = _gpt2_activation(cfg)
 
     wte = _pick(w, ("transformer.wte.weight", "wte.weight")).astype(dtype)
     wpe = _pick(w, ("transformer.wpe.weight", "wpe.weight")).astype(dtype)
@@ -322,28 +448,49 @@ def _map_gpt2(
         idx = l
         pfx = f"transformer.h.{l}." if f"transformer.h.{l}.ln_1.weight" in w else f"h.{l}."
         c_attn_w = w[f"{pfx}attn.c_attn.weight"].astype(dtype)
-        # HF GPT-2 Conv1D stores (in_features, 3*dm); standard Linear stores (3*dm, in_features)
+        # HF GPT-2 Conv1D stores (in_features, 3*dm); standard Linear stores (3*dm, in_features).
+        # attn.c_proj is square in both layouts, so the fused c_attn shape is the layout key.
         if c_attn_w.shape == (dm, 3 * dm):
+            conv1d_layout = True
             c_attn_w = c_attn_w.T
+        elif c_attn_w.shape == (3 * dm, dm):
+            conv1d_layout = False
+        else:
+            raise ValueError(
+                f"{pfx}attn.c_attn.weight shape {c_attn_w.shape} is neither Conv1D {(dm, 3 * dm)} "
+                f"nor Linear {(3 * dm, dm)}"
+            )
         c_attn_b = w[f"{pfx}attn.c_attn.bias"].astype(dtype)
         wq, wk, wv = np.split(c_attn_w, 3, axis=0)
         bq, bk, bv = np.split(c_attn_b, 3, axis=0)
 
         c_proj_w = w[f"{pfx}attn.c_proj.weight"].astype(dtype)
-        if c_proj_w.shape == (dm, dm):
+        if conv1d_layout:
+            if c_proj_w.shape != (dm, dm):
+                raise ValueError(f"{pfx}attn.c_proj.weight Conv1D shape must be {(dm, dm)}, got {c_proj_w.shape}")
             # GPT-2 Conv1D is x @ W + b -> linear weight is W.T: (out=dm, in=dm)
             c_proj_w = c_proj_w.T
+        elif c_proj_w.shape != (dm, dm):
+            raise ValueError(f"{pfx}attn.c_proj.weight Linear shape must be {(dm, dm)}, got {c_proj_w.shape}")
         c_proj_b = w[f"{pfx}attn.c_proj.bias"].astype(dtype)
         # Wo in SEL has shape [nh, dm, dk] summing Wo[h] @ ctx[h] over h
         wo = np.ascontiguousarray(c_proj_w.reshape(dm, nh, dk).transpose(1, 0, 2))
 
         fc_w = w[f"{pfx}mlp.c_fc.weight"].astype(dtype)
-        if fc_w.shape == (dm, dh):
+        if conv1d_layout:
+            if fc_w.shape != (dm, dh):
+                raise ValueError(f"{pfx}mlp.c_fc.weight Conv1D shape must be {(dm, dh)}, got {fc_w.shape}")
             fc_w = fc_w.T
+        elif fc_w.shape != (dh, dm):
+            raise ValueError(f"{pfx}mlp.c_fc.weight Linear shape must be {(dh, dm)}, got {fc_w.shape}")
         fc_b = w[f"{pfx}mlp.c_fc.bias"].astype(dtype)
         proj_w = w[f"{pfx}mlp.c_proj.weight"].astype(dtype)
-        if proj_w.shape == (dh, dm):
+        if conv1d_layout:
+            if proj_w.shape != (dh, dm):
+                raise ValueError(f"{pfx}mlp.c_proj.weight Conv1D shape must be {(dh, dm)}, got {proj_w.shape}")
             proj_w = proj_w.T
+        elif proj_w.shape != (dm, dh):
+            raise ValueError(f"{pfx}mlp.c_proj.weight Linear shape must be {(dm, dh)}, got {proj_w.shape}")
         proj_b = w[f"{pfx}mlp.c_proj.bias"].astype(dtype)
 
         payload[f"p::attn{idx}.LnW"] = w[f"{pfx}ln_1.weight"].astype(dtype)
@@ -373,7 +520,17 @@ def _map_gpt2(
     payload["p::out0.LnB"] = ln_f_b
     if not tied:
         payload["p::out0.Wo"] = lm_head if lm_head is not None else wte
-    return payload, {"L": seq_len, "DM": dm, "NH": nh, "DK": dk, "DH": dh, "NL": nl, "V": v, "tied_embeddings": tied}
+    return payload, {
+        "L": seq_len,
+        "DM": dm,
+        "NH": nh,
+        "DK": dk,
+        "DH": dh,
+        "NL": nl,
+        "V": v,
+        "tied_embeddings": tied,
+        "activation_function": gpt2_act,
+    }
 
 
 def _map_llama_or_gemma(
@@ -399,8 +556,10 @@ def _map_llama_or_gemma(
     v = int(cfg["vocab_size"])
     eps = float(cfg.get("rms_norm_eps", 1e-6))
     theta = float(cfg.get("rope_theta", 10000.0))
+    rope_scaling = _rope_scaling_dict(cfg)
+    win = _sliding_window_size(cfg, seq_len)
 
-    cos, sin, rot = build_rope_tables(seq_len, dk, theta=theta, dtype=dtype)
+    cos, sin, rot = build_rope_tables(seq_len, dk, theta=theta, dtype=dtype, rope_scaling=rope_scaling)
     em = _pick(
         w,
         (
@@ -420,6 +579,7 @@ def _map_llama_or_gemma(
         "DH": np.asarray(float(dh), dtype=np.float64),
         "NL": np.asarray(float(nl), dtype=np.float64),
         "V": np.asarray(float(v), dtype=np.float64),
+        "WIN": np.asarray(float(win), dtype=np.float64),
         "Cos": cos,
         "Sin": sin,
         "Rot": rot,
@@ -513,6 +673,7 @@ def _map_llama_or_gemma(
         "NL": nl,
         "V": v,
         "tied_embeddings": tied,
+        "WIN": win,
     }
 
 
@@ -537,6 +698,13 @@ def _map_vlm(
     ni = (img_size // patch_size) ** 2
     pd = channels * patch_size * patch_size
     veps = float(vcfg.get("layer_norm_eps", 1e-6))
+    vision_mt = str(vcfg.get("model_type", "")).lower()
+    if vision_mt in ("clip_vision_model", "clip") or "vision_feature_layer" in cfg or "vision_feature_select_strategy" in cfg:
+        raise ValueError(
+            "CLIP-style LLaVA vision towers are not supported: hf2sel expects a patch-only ViT/SigLIP table of "
+            f"length NI={ni}, erf GELU, and a final-layer projector. Stock LLaVA uses a [CLS] token, "
+            "quick_gelu, and typically vision_feature_layer=-2."
+        )
 
     dm = int(tcfg["hidden_size"])
     dmp = int(cfg.get("projector_hidden_size", dm))
@@ -554,11 +722,21 @@ def _map_vlm(
     )
 
     vp = "vision_tower.vision_model." if "vision_tower.vision_model.embeddings.patch_embedding.weight" in w else "vision_model."
+    if f"{vp}embeddings.class_embedding" in w:
+        raise ValueError(
+            f"Checkpoint contains {vp}embeddings.class_embedding; CLIP [CLS] vision towers are not supported by vlm.sel."
+        )
     wp_conv = w[f"{vp}embeddings.patch_embedding.weight"].astype(dtype)  # (DV, C, P, P) or (DV, PD)
     wp = np.ascontiguousarray(wp_conv.reshape(dv, pd))
     bp_raw = w.get(f"{vp}embeddings.patch_embedding.bias")
     bp = bp_raw.astype(dtype) if bp_raw is not None else np.zeros((dv,), dtype=dtype)
-    pv = np.ascontiguousarray(w[f"{vp}embeddings.position_embedding.weight"].astype(dtype)[:ni])
+    pos_w = w[f"{vp}embeddings.position_embedding.weight"]
+    if pos_w.shape[0] != ni:
+        raise ValueError(
+            f"{vp}embeddings.position_embedding.weight has length {pos_w.shape[0]}, expected NI={ni} patch positions. "
+            "A length of NI+1 usually means a CLIP [CLS] token, which vlm.sel does not model."
+        )
+    pv = np.ascontiguousarray(pos_w.astype(dtype))
 
     iv = np.zeros((total_l, ni), dtype=dtype)
     for t in range(ni):
@@ -816,7 +994,17 @@ def ingest_model(
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Missing config.json in {src_path}")
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if int(seq_len) < 2:
+        raise ValueError(f"seq_len={seq_len} is too small: next-token training loss requires at least 2 tokens")
     fam = family or detect_family(cfg)
+    mt = str(cfg.get("model_type", "")).lower()
+    archs = " ".join(str(a).lower() for a in cfg.get("architectures", []))
+    if fam == "gemma" and ("gemma2" in mt or "gemma2" in archs):
+        raise ValueError("Gemma 2 checkpoints cannot be ingested with --family gemma; Gemma 2 operators are not modeled.")
+    if fam == "llama" and ("qwen3" in mt or "qwen3" in archs):
+        raise ValueError("Qwen3 checkpoints cannot be ingested with --family llama; Qwen3 Q/K RMSNorm is not modeled.")
+    if fam == "vlm" and any(tag in mt or tag in archs for tag in ("paligemma", "qwen2_vl")):
+        raise ValueError(f"model_type='{mt}' cannot be ingested with --family vlm; that architecture is not modeled.")
     weights = load_safetensors(src_path)
 
     if fam == "gpt2":
@@ -836,7 +1024,10 @@ def ingest_model(
     npz_dst = out_p / "tensors.npz"
     st_dst = (out_p / "tensors.safetensors") if emit_safetensors else None
     tied = bool(dims.get("tied_embeddings", False))
-    sel_dst.write_text(_render_sel_template(fam, tied=tied), encoding="utf-8")
+    sel_dst.write_text(
+        _render_sel_template(fam, tied=tied, gpt2_activation=str(dims.get("activation_function", "gelu_new"))),
+        encoding="utf-8",
+    )
     if emit_npz:
         np.savez(npz_dst, **payload)
     if st_dst is not None:

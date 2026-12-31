@@ -31,3 +31,4 @@ depends on:
 - written `.safetensors` JSON headers are right-padded with ASCII spaces (`0x20`) to an exact multiple of 8 bytes
 - 0D `F64` scalars retain `float64` precision; non-scalar `F64`, `F16`, and `BF16` tensors decode to `float32`; `I64` tensors decode to `int32`
 - files under 8 bytes or declaring a header length beyond EOF raise `ValueError`; directories without `*.safetensors` files raise `FileNotFoundError`
+- tensor `data_offsets` outside the data section, or whose byte length does not match `dtype` × `shape`, raise `ValueError`

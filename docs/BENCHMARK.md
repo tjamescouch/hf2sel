@@ -12,13 +12,13 @@ This document records an apples-to-apples benchmark of `hf2sel` + `sel2metal` (`
 
 Both workloads were ingested from `config.json` + `model.safetensors` by `hf2sel` (zero PyTorch) into `(model.sel, tensors.safetensors)`, `mmap`-loaded directly by `sel2metal`, and **all four engines executed the exact same `float32` parameter tensors and token/patch inputs**:
 
-1. **Multimodal SmolVLM / Idefics3 (`20,683,136` params, `52`-line `smolvlm.sel`)**
+1. **Multimodal SmolVLM / Idefics3 (`20,683,136` params, `53`-line `smolvlm.sel`)**
    - **Vision tower:** 4-layer bidirectional `SigLIP` (`128×128` RGB → `64` `16×16` patches, `DV = 256`, `NHV = 4`, `DHV = 1024`, affine `LayerNorm`, `tanh`-approx `GELU`).
    - **Connector:** Exact Idefics3 `4×4` `pixel_shuffle` (`64 → 4` visual tokens of width `4096`) + bias-free linear projection (`4096 → 384`).
    - **Language decoder:** 6-layer causal `RoPE + GQA + SwiGLU` (`DM = 384`, `NH = 6`, `NKV = 2`, `DH = 1024`, `V = 8,192`, `L = 4` visual + `60` text = `64` tokens).
 2. **Real Hugging Face `GPT-2` (`openai-community/gpt2`, `123,702,528` tied params at `L = 64`, `27`-line `gpt2.sel`)**
    - Ingested from local Hugging Face `model.safetensors` shard in **`418.4 ms`** (with tied `Em[50257, 768]` shared across input token lookup and output logits projection, `Conv1D` transpose to `[out, in]`, and `[NH, DK, DM]` head split).
-   - 12 causal MHA layers, `DM = 768`, `NH = 12`, `DH = 3072`, `V = 50,257`, exact `erf` `GELU`, `L = 64`.
+   - 12 causal MHA layers, `DM = 768`, `NH = 12`, `DH = 3072`, `V = 50,257`, HF `gelu_new` tanh-approx `GELU`, `L = 64`.
 
 ### Numerical Verification (`||logits||₂` in `float32`)
 
@@ -93,4 +93,4 @@ For `sel2metal`, which runs as a standalone C++ CLI binary (`--data run_in.safet
 2. **Runs where PyTorch, JAX, and MLX cannot go:**
    - Zero Python, zero PyTorch, zero multi-GB wheel tree: the exact same `.sel` + `.safetensors` lowers to standalone **Metal**, **CUDA**, **C++ CPU**, **browser WebGPU (`WGSL`)**, or **RTL hardware (`sel2rtl`)**.
 3. **Radical architectural transparency:**
-   - Every modern LLM/VLM family (`GPT-2`, `Llama/Qwen/SmolLM`, `Gemma`, `LLaVA/PaliGemma`, `SmolVLM/Idefics3`) fits in **26–53 lines** of readable equations—so you can differentiate *through* a pretrained VLM directly inside a physics simulator, game loop, or circuit optimizer.
+   - Supported families (`GPT-2`, `Llama/Qwen2/SmolLM`, `Gemma 1`, patch-only ViT/SigLIP VLMs, `SmolVLM/Idefics3`) fit in **26–53 lines** of readable equations—so you can differentiate *through* a pretrained VLM directly inside a physics simulator, game loop, or circuit optimizer.

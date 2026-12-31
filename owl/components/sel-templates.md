@@ -5,16 +5,16 @@ canonical 26–53 line selection calculus (`.sel`) templates for the supported t
 ## state
 
 - five packaged templates under `hf2sel/templates/`:
-  - `gpt2.sel` (27 lines): learned positional encoding, affine `LayerNorm`, causal `MHA`, exact `erf` `GELU`
-  - `llama.sel` (26 lines): `RMSNorm`, half-split `RoPE`, `GQA` with QKV bias slots, `SwiGLU`
-  - `gemma.sel` (26 lines): `sqrt(DM)` embedding scale, `(1 + w)` `RMSNorm`, bias-free `RoPE-GQA`, exact `erf` `GeGLU`
+  - `gpt2.sel` (27 lines): learned positional encoding, affine `LayerNorm`, causal `MHA`, HF `gelu_new` tanh GELU by default
+  - `llama.sel` (26 lines): `RMSNorm`, half-split `RoPE`, optional sliding-window mask `WIN`, `GQA` with QKV bias slots, `SwiGLU`
+  - `gemma.sel` (26 lines): `sqrt(DM)` embedding scale, `(1 + w)` `RMSNorm`, bias-free `RoPE-GQA`, tanh-approx `GeGLU`
   - `vlm.sel` (50 lines): bidirectional `ViT`/`SigLIP` patch tower, 2-layer `GELU` projector, `Iv`/`It` modality fusion, causal `RoPE-GQA-SwiGLU` decoder
   - `smolvlm.sel` (53 lines): bidirectional `SigLIP` `tanh`-`GELU` tower, `Ps` `pixel_shuffle` + linear connector `Wc`, `Iv`/`It` fusion, causal `RoPE-GQA-SwiGLU` decoder
 - rendered `model.sel` specialized for tied (`Em`) or untied (`Wo`) vocabulary projection
 
 ## capabilities
 
-- define both forward inference (`logits`) and symbolic reverse-mode training loss (`fit = @ +[i] xent(...[i], Toks[i]) / L`) in one self-contained `.sel` file
+- define both forward inference (`logits`) and symbolic reverse-mode next-token training loss (`fit = @ +[i: 0..L-2] xent(...[i], Toks[i+1]) / (L - 1)`) in one self-contained `.sel` file
 - express scaled dot-product attention as `E[j ~ %[j; sqrt(dk)] (M[i, j] - q . k)] v[j]` (with upper-triangular `1e9` causal mask `M` on decoders and `0.0` on bidirectional vision towers) so `sel2metal` pattern-matches fused tiled FlashAttention
 - specialize output projection cleanly between tied `Em` (`map(\x. Em x)`) and untied `Wo[V, DM]` across all five templates
 - compose `NL` decoder blocks and `NVL` vision blocks via operator exponentiation `((attn >> ffn) ** NL)` [partial: `sel2metal` currently unrolls `** NL` prior to autodiff and shader emission]
