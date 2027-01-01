@@ -18,7 +18,7 @@ stack, differential parity, representation, and compiler boundary rules for `hf2
 
 - keep every canonical `.sel` template within 25–55 lines of pure declarative Selection Calculus with zero target-specific intrinsics
 - prefix every learnable tensor key in emitted `.npz` and `.safetensors` archives with `p::<module><0-based-layer>.<param>`
-- encode non-differentiable dimensions and norm epsilons (`L`, `DM`, `NH`, `NKV`, `NG`, `DK`, `DH`, `NL`, `V`, `NI`, `NV`, `SF2`, `PD`, `DV`, `NHV`, `DKV`, `DHV`, `NVL`, `DMP`, `EPS`, `VEPS`, `LEPS`) as 0-dimensional `float64` scalars
+- encode non-differentiable dimensions and norm epsilons (`L`, `DM`, `NH`, `NKV`, `NG`, `DK`, `DH`, `NL`, `V`, `WIN`, `NI`, `NV`, `SF2`, `PD`, `DV`, `NHV`, `DKV`, `DHV`, `NVL`, `DMP`, `EPS`, `VEPS`, `LEPS`) as 0-dimensional `float64` scalars
 - reshape and transpose multi-head and pixel-shuffle projection weights at ingestion time (`[NH, DK, DM]` / `[NH, DM, DK]` for MHA, `[NKV, NG, DK, DM]` / `[NKV, NG, DM, DK]` for GQA, `[SF^2, DM, DV]` for SmolVLM `Wc`) so `.sel` templates stay pure tensor contractions
 
 ## performance and compiler boundaries

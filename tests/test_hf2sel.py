@@ -69,6 +69,7 @@ def test_gpt2_conv1d_cpu_and_metal(tmp_path: Path) -> None:
         "vocab_size": v,
         "n_positions": max_p,
         "layer_norm_epsilon": 1e-5,
+        "activation_function": "gelu_new",
     }
     w: Dict[str, np.ndarray] = {
         "transformer.wte.weight": _rand(rng, v, dm),

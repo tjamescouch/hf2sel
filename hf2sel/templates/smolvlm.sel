@@ -1,6 +1,6 @@
 -- Canonical SmolVLM / Idefics3 Visual LLM (SigLIP Tanh-GELU Tower + Pixel-Shuffle Linear Connector + RoPE-GQA-SwiGLU Decoder)
 pos = linspace(0, L - 1, L)
-M[i, j] = 1e9 * ((pos[j] - pos[i]) > 0)
+M[i, j] = 1e9 * (((pos[j] - pos[i]) > 0) + ((pos[i] - pos[j]) >= WIN))
 
 rms(x, w, eps) = w * (x / sqrt(mean(x * x) + eps))
 ln(x, w, b, eps) = w * ((x - mu) / sqrt(mean((x - mu) * (x - mu)) + eps)) + b
@@ -48,5 +48,5 @@ v_enc = vision(NI, NV, SF2, DV, PD, DKV, NHV, DHV, DM)
 mm_in = mm_fuse(V, DM)
 l_dec = ((l_attn(DM, DK, NKV, NG) >> l_ffn(DM, DH)) ** NL) >> l_out(DM, V)
 
-fit = @ +[i] xent((l_dec(mm_in(v_enc(Patches), Toks)))[i], Toks[i]) / L
+fit = @ +[i: 0..L-2] xent((l_dec(mm_in(v_enc(Patches), Toks)))[i], Toks[i+1]) / (L - 1)
 logits = l_dec(mm_in(v_enc(Patches), Toks))

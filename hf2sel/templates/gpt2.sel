@@ -4,7 +4,7 @@ M[i, j] = 1e9 * ((pos[j] - pos[i]) > 0)
 
 ln(x, w, b, eps) = w * ((x - mu) / sqrt(mean((x - mu) * (x - mu)) + eps)) + b
   where mu = mean(x)
-gelu(u) = 0.5 * u * (1.0 + erf(u / sqrt(2.0)))
+gelu(u) = 0.5 * u * (1.0 + tanh(sqrt(2.0 / pi) * (u + 0.044715 * u * u * u)))
 
 attn(dm, dk, nh) ? LnW[dm], LnB[dm], Wq[nh, dk, dm], bq[nh, dk], Wk[nh, dk, dm], bk[nh, dk], Wv[nh, dk, dm], bv[nh, dk], Wo[nh, dm, dk], bo[dm] = \xs. y
   where nx[i] = ln(xs[i], LnW, LnB, EPS),
@@ -23,5 +23,5 @@ embed(v, n, d) ? Em[v, d], P[n, d] = \toks. map(\x. Em x) (trunk h)
 
 net = embed(V, L, DM)
 
-fit = @ +[i] xent(net(Toks)[i], Toks[i]) / L
+fit = @ +[i: 0..L-2] xent(net(Toks)[i], Toks[i+1]) / (L - 1)
 logits = net(Toks)
